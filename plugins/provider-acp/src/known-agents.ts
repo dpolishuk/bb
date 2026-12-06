@@ -108,6 +108,7 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     dialect: "grok",
     providerUsage: true,
     providerInstallation: true,
+    supportsNativeUserQuestion: true,
     supportsManualCompaction: true,
     reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     fork: "none",

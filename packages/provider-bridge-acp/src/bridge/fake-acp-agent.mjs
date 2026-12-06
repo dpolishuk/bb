@@ -179,6 +179,8 @@ const modelConfig = process.env.FAKE_ACP_MODEL_CONFIG === "1";
 const modelsField = process.env.FAKE_ACP_MODELS_FIELD === "1";
 const thoughtLevelConfig = process.env.FAKE_ACP_THOUGHT_LEVEL_CONFIG === "1";
 const grokContext = process.env.FAKE_ACP_GROK_CONTEXT === "1";
+const grokContextMissingModel = process.env.FAKE_ACP_GROK_CONTEXT_MISSING_MODEL;
+const grokCapabilities = process.env.FAKE_ACP_GROK_CAPABILITIES === "1";
 const unmappedReasoningConfig =
   process.env.FAKE_ACP_UNMAPPED_REASONING_CONFIG === "1";
 const acceptNativeReasoning =
@@ -211,6 +213,10 @@ const authMethods = (process.env.FAKE_ACP_AUTH_METHODS ?? "")
   .map((method) => method.trim())
   .filter(Boolean);
 const authOptional = process.env.FAKE_ACP_AUTH_OPTIONAL === "1";
+const authFailureOnce = process.env.FAKE_ACP_AUTH_FAILURE_ONCE === "1";
+const authReject = process.env.FAKE_ACP_AUTH_REJECT;
+const exitOnAuthenticate = process.env.FAKE_ACP_EXIT_ON_AUTHENTICATE;
+let authAttempts = 0;
 const terminalAuthArgs = process.env.FAKE_ACP_TERMINAL_AUTH_ARGS;
 const sessionNewError = process.env.FAKE_ACP_SESSION_NEW_ERROR;
 const exitOnSessionNew = process.env.FAKE_ACP_EXIT_ON_SESSION_NEW;
@@ -565,7 +571,14 @@ function configState() {
       availableModels: fakeModels.map((model) => ({
         modelId: model.value,
         name: model.name,
-        ...(grokContext ? { _meta: { totalContextTokens: 500_000 } } : {}),
+        ...(grokContext && model.value !== grokContextMissingModel
+          ? {
+              _meta: {
+                totalContextTokens:
+                  model.value === "fake/strong" ? 256_000 : 500_000,
+              },
+            }
+          : {}),
       })),
     };
   }
@@ -1201,9 +1214,34 @@ async function handleMessage(message) {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession,
-            promptCapabilities: { image: false },
+            promptCapabilities: {
+              image: process.env.FAKE_ACP_PROMPT_IMAGE === "1",
+              ...(process.env.FAKE_ACP_PROMPT_EMBEDDED === "1"
+                ? { embeddedContext: true }
+                : {}),
+            },
             ...(agentMeta === undefined ? {} : { _meta: agentMeta }),
             ...(mcpHttpCapability ? { mcpCapabilities: { http: true } } : {}),
+            ...(grokCapabilities
+              ? {
+                  _meta: {
+                    "x.ai/fs_notify": true,
+                    "x.ai/hooks": {
+                      blockingEvents: ["pre_tool_use", "stop"],
+                      decisions: ["deny", "block"],
+                      stopSignals: ["continue", "stopReason"],
+                    },
+                    "x.ai/capabilities": {
+                      toolOverrides: {
+                        x_keyword_search: true,
+                        x_semantic_search: true,
+                        x_user_search: false,
+                        x_thread_fetch: false,
+                      },
+                    },
+                  },
+                }
+              : {}),
             ...(forkSession ||
             resumeSession ||
             closeSession ||
@@ -1224,6 +1262,38 @@ async function handleMessage(message) {
                 }
               : {}),
           },
+          ...(grokCapabilities
+            ? {
+                _meta: {
+                  modelState: {
+                    currentModelId: "grok-test",
+                    availableModels: [
+                      {
+                        modelId: "grok-test",
+                        _meta: {
+                          totalContextTokens: 500000,
+                          supportsReasoningEffort: true,
+                          reasoningEffort: "high",
+                          reasoningEfforts: [
+                            { id: "xhigh", name: "Extra High" },
+                            { id: "high", name: "High", default: true },
+                            { id: "medium" },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                  availableCommands: [
+                    { name: "compact", description: "Compact the session" },
+                    { name: "goal", inputHint: "Describe the goal" },
+                  ],
+                  cancelRewind: true,
+                  sessionRecap: true,
+                  feedbackTraceOffer: false,
+                  voiceMode: true,
+                },
+              }
+            : {}),
           ...(process.env.FAKE_ACP_AGENT_VERSION
             ? {
                 agentInfo: {
@@ -1255,11 +1325,37 @@ async function handleMessage(message) {
       return;
     case "authenticate": {
       const methodId = message.params?.methodId;
+      authAttempts += 1;
+      if (exitOnAuthenticate !== undefined) {
+        process.exit(Number(exitOnAuthenticate));
+      }
+      if (authFailureOnce && authAttempts === 1) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32000, message: "synthetic auth failure" },
+        });
+        return;
+      }
       if (!authMethods.includes(methodId)) {
         send({
           jsonrpc: "2.0",
           id: message.id,
           error: { code: -32602, message: `unsupported auth: ${methodId}` },
+        });
+        return;
+      }
+      if (authReject === "invalid" || authReject === "expired") {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: {
+            code: -32000,
+            message:
+              authReject === "expired"
+                ? "expired credentials"
+                : "invalid credentials",
+          },
         });
         return;
       }

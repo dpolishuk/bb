@@ -1,5 +1,10 @@
 {
   "protocolVersion": 293,
-  "sha256": "5ba3ab4cfe2517faffe3cf7644c2f84a6d0bd02f7faaec877344d62424d34d90",
-  "compatibleChanges": []
+  "sha256": "a269f9a47d52541192ff0bb2d6c10406b11c8860996fe1654074f2c2b0880fb7",
+  "compatibleChanges": [
+    {
+      "sha256": "a269f9a47d52541192ff0bb2d6c10406b11c8860996fe1654074f2c2b0880fb7",
+      "reason": "Optional user-question previews preserve preview-less protocol 293 requests; contract.test.ts round-trips both forms and preserves exact preview text"
+    }
+  ]
 }

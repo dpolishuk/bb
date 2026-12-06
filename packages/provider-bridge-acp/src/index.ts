@@ -1,6 +1,15 @@
 export { experimental_providerBridge as acpProviderBridge } from "./bridge/bridge.js";
 
 export { registerAcpDialect } from "./dialect.js";
+export { decodeGrokCapabilitySnapshot } from "./grok-capabilities.js";
+export type {
+  GrokCapabilitySnapshot,
+  GrokCommandCapability,
+  GrokHooksCapability,
+  GrokModelCapability,
+  GrokReasoningEffort,
+  GrokToolOverrides,
+} from "./grok-capabilities.js";
 export type {
   AcpClientRequestOutcome,
   AcpDelegationReport,

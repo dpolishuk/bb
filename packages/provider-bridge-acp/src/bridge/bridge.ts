@@ -51,13 +51,23 @@ import type {
 } from "@bb/provider-bridge-protocol/bridge-kit";
 import { execPortableFile } from "@bb/process-utils";
 import { randomBytes, randomUUID } from "node:crypto";
-import { promises as fs, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  promises as fs,
+  readFileSync,
+  readSync,
+  statSync,
+} from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, basename, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
+  ACP_CAPABILITIES_SNAPSHOT_METHOD,
   ACP_COMPACTION_COMPLETED_METHOD,
   ACP_COMPACTION_STARTED_METHOD,
   ACP_DEFAULT_MODEL_ID,
@@ -88,6 +98,10 @@ import {
   type AcpModelCatalogSettle,
   type AcpNativeQuestion,
 } from "../dialect.js";
+import {
+  decodeGrokCapabilitySnapshot,
+  type GrokCapabilitySnapshot,
+} from "../grok-capabilities.js";
 import type { AcpMaintenanceDialect } from "./provider-maintenance.js";
 import { describeAcpSignIn } from "../auth-guidance.js";
 import {
@@ -234,7 +248,9 @@ interface AcpThreadSession {
   agentUpdateCount: number;
   publishedThreadState: Map<string, string>;
   capabilities: AcpAgentCapabilities | undefined;
+  grokCapabilities: GrokCapabilitySnapshot | null;
   supportsImageInput: boolean;
+  supportsEmbeddedContext: boolean;
   supportsLoadSession: boolean;
   policy: AcpSessionPolicy;
   pendingInstructions: string | undefined;
@@ -411,9 +427,19 @@ function rememberGrokContextWindow(
   if (session.dialect.id !== "grok") {
     return;
   }
+  const previousSize = session.grokContextWindowSize;
   const size = grokContextWindowSizeFromSessionModels(models);
-  if (size !== undefined) {
-    session.grokContextWindowSize = size;
+  session.grokContextWindowSize = size;
+  if (previousSize !== undefined && size === undefined) {
+    sendThreadDeltas(session.bbThreadId, [
+      {
+        kind: "contextWindow",
+        used: null,
+        size: null,
+        estimated: false,
+        attach: "open",
+      },
+    ]);
   }
 }
 
@@ -1756,6 +1782,7 @@ async function selectAcpNativeModel(args: {
           currentModelId: selection.modelId,
         }),
     };
+    rememberGrokContextWindow(session, session.nativeConfig.models);
   }
   await selectAcpNativeReasoning({
     session,
@@ -1833,23 +1860,20 @@ async function selectAcpNativeReasoning(args: {
     thoughtLevelOption,
   );
   if (value === undefined) {
-    return;
+    throw new Error(
+      `Reasoning level "${reasoningLevel}" is not supported by model "${args.modelSelection.modelId}".`,
+    );
   }
-  let configState: AcpConfigStateResult | null;
-  try {
-    configState = await args.session.connection.request({
-      method: "session/set_config_option",
-      params: {
-        sessionId: args.sessionId,
-        configId: thoughtLevelOption.id,
-        value,
-      },
-      resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
-      timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
-    });
-  } catch {
-    return;
-  }
+  const configState = await args.session.connection.request({
+    method: "session/set_config_option",
+    params: {
+      sessionId: args.sessionId,
+      configId: thoughtLevelOption.id,
+      value,
+    },
+    resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
+    timeoutMs: ACP_SESSION_CONFIG_TIMEOUT_MS,
+  });
   recordAcpConfigValue(args.session, configState, thoughtLevelOption.id, value);
 }
 
@@ -1935,6 +1959,72 @@ function textWithBbSkillCommandsSpelledOut(
   return text;
 }
 
+const EMBEDDED_TEXT_BYTE_LIMIT = 64 * 1024;
+const EMBEDDED_TEXT_OPEN_FLAGS =
+  process.platform === "win32"
+    ? "r"
+    : constants.O_RDONLY | constants.O_NONBLOCK;
+
+function imageBlockFromDataUrl(
+  url: string,
+): { type: "image"; data: string; mimeType: string } | undefined {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/_=-]+)$/u.exec(
+    url,
+  );
+  const mimeType = match?.[1];
+  const data = match?.[2];
+  if (!mimeType || !data) {
+    return undefined;
+  }
+  return { type: "image", mimeType: mimeType.toLowerCase(), data };
+}
+
+function embeddedTextResource(
+  path: string,
+  mimeType: string | undefined,
+): AcpContentBlock | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, EMBEDDED_TEXT_OPEN_FLAGS);
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > EMBEDDED_TEXT_BYTE_LIMIT) {
+      return undefined;
+    }
+    const bytes = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) {
+        return undefined;
+      }
+      offset += count;
+    }
+    if (bytes.includes(0)) {
+      return undefined;
+    }
+    const text = bytes.toString("utf8");
+    if (!bytes.equals(Buffer.from(text, "utf8"))) {
+      return undefined;
+    }
+    return {
+      type: "resource",
+      resource: {
+        uri: pathToFileURL(path).href,
+        mimeType: mimeType && mimeType.length > 0 ? mimeType : "text/plain",
+        text,
+      },
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 function buildPromptContentBlocks(
   session: AcpThreadSession,
   input: PromptInput[],
@@ -1958,9 +2048,15 @@ function buildPromptContentBlocks(
           text: textWithBbSkillCommandsSpelledOut(session, item),
         });
         break;
-      case "image":
-        blocks.push({ type: "text", text: `[image attachment: ${item.url}]` });
+      case "image": {
+        const image = session.supportsImageInput
+          ? imageBlockFromDataUrl(item.url)
+          : undefined;
+        blocks.push(
+          image ?? { type: "text", text: `[image attachment: ${item.url}]` },
+        );
         break;
+      }
       case "localImage": {
         if (!session.supportsImageInput) {
           blocks.push({
@@ -1984,13 +2080,19 @@ function buildPromptContentBlocks(
         }
         break;
       }
-      case "localFile":
-        blocks.push({
-          type: "resource_link",
-          uri: `file://${item.path}`,
-          name: item.name ?? basename(item.path),
-        });
+      case "localFile": {
+        const embedded = session.supportsEmbeddedContext
+          ? embeddedTextResource(item.path, item.mimeType)
+          : undefined;
+        blocks.push(
+          embedded ?? {
+            type: "resource_link",
+            uri: `file://${item.path}`,
+            name: item.name ?? basename(item.path),
+          },
+        );
         break;
+      }
     }
   }
 
@@ -2665,7 +2767,9 @@ async function startAgentSession(
     turnOutputCount: 0,
     publishedThreadState: new Map(),
     capabilities: undefined,
+    grokCapabilities: null,
     supportsImageInput: false,
+    supportsEmbeddedContext: false,
     supportsLoadSession: false,
     policy: {
       permissionMode: params.permissionMode,
@@ -2705,12 +2809,15 @@ async function startAgentSession(
       elicitation: true,
     });
     session.capabilities = capabilities;
+    session.grokCapabilities =
+      dialect.id === "grok" ? decodeGrokCapabilitySnapshot(capabilities) : null;
     await authenticateAcpAgent({
       connection,
       env: childEnv,
       capabilities,
     });
     session.supportsImageInput = capabilities.prompt.image;
+    session.supportsEmbeddedContext = capabilities.prompt.embeddedContext;
     const supportsLoadSession = capabilities.session.load;
     const supportsFork = capabilities.session.fork;
     if (request.kind === "fork" && !supportsFork) {
@@ -2935,6 +3042,12 @@ async function startAgentSession(
       providerThreadId: sessionId,
       sessionRestorable: session.supportsLoadSession,
     });
+    if (session.grokCapabilities !== null) {
+      sendNotification(ACP_CAPABILITIES_SNAPSHOT_METHOD, {
+        threadId: bbThreadId,
+        capabilities: session.grokCapabilities,
+      });
+    }
     if (request.kind !== "resume" || !request.continuesTurn) {
       sendThreadDeltas(bbThreadId, [{ kind: "session.reset" }]);
     }

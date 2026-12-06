@@ -180,15 +180,18 @@ const OPTIONAL_SERVER_FIELD_GROUPS: readonly OptionalServerFieldGroup[] = [
   },
   {
     reason:
-      "A user question omits shortLabel when its prompt is short enough to title the row itself, omits options when it takes free text only, and omits an option description when the option label needs no gloss. Each absence is the question's shape, not missing data.",
+      "A user question omits shortLabel when its prompt is short enough to title the row itself, omits options when it takes free text only, and omits an option description or preview when the option has no gloss or separate preview. Each absence is the question's shape, not missing data.",
     fields: [
       "threadPendingInteractionsResponseSchema.payload.questions.options",
       "threadPendingInteractionsResponseSchema.payload.questions.options.description",
+      "threadPendingInteractionsResponseSchema.payload.questions.options.preview",
       "threadPendingInteractionsResponseSchema.payload.questions.shortLabel",
       "threadTimelineResponseSchema.rows.questions.options",
       "threadTimelineResponseSchema.timelinePage.olderRowUpdates.questions.options",
       "threadTimelineResponseSchema.rows.questions.options.description",
       "threadTimelineResponseSchema.timelinePage.olderRowUpdates.questions.options.description",
+      "threadTimelineResponseSchema.rows.questions.options.preview",
+      "threadTimelineResponseSchema.timelinePage.olderRowUpdates.questions.options.preview",
       "threadTimelineResponseSchema.rows.questions.shortLabel",
       "threadTimelineResponseSchema.timelinePage.olderRowUpdates.questions.shortLabel",
     ],

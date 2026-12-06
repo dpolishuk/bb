@@ -248,20 +248,11 @@ export function grokContextWindowSizeFromSessionModels(
   if (!parsed.success) {
     return undefined;
   }
-  const available = parsed.data.availableModels ?? [];
   const currentId = parsed.data.currentModelId;
-  const ordered = [
-    ...(currentId === undefined
-      ? []
-      : available.filter((model) => model.modelId === currentId)),
-    ...available,
-  ];
-  for (const model of ordered) {
-    if (model._meta !== undefined) {
-      return model._meta.totalContextTokens;
-    }
-  }
-  return undefined;
+  const current = (parsed.data.availableModels ?? []).find(
+    (model) => model.modelId === currentId,
+  );
+  return current?._meta?.totalContextTokens;
 }
 
 export function grokContextUsageFromPromptResult(

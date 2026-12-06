@@ -80,6 +80,9 @@ export function acpProviderDeclaration(
       ...(agent.supportsManualCompaction === true
         ? { supportsManualCompaction: true }
         : {}),
+      ...(agent.supportsNativeUserQuestion === true
+        ? { supportsNativeUserQuestion: true }
+        : {}),
       ...(agent.supportsSubagentMessaging === true
         ? { experimental_supportsSubagentMessaging: true }
         : {}),

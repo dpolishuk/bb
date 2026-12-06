@@ -188,6 +188,16 @@ function printUserQuestionInteraction(
           .map((option) => option.label)
           .join(", ")}`,
       );
+      for (const option of question.options) {
+        if (!option.preview) {
+          continue;
+        }
+        const [firstLine, ...remainingLines] = option.preview.split("\n");
+        console.log(`      Preview (${option.label}): ${firstLine}`);
+        for (const line of remainingLines) {
+          console.log(`        ${line}`);
+        }
+      }
     }
     if (question.allowFreeText) {
       console.log("      Free text: allowed");

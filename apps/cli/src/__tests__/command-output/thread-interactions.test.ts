@@ -24,7 +24,18 @@ describe("bb thread interactions command output", () => {
         threadId: "thread-show-question",
         status: "resolved",
         resolvedAt: Date.now(),
-        payload: fixtures.makeUserQuestionPayload(),
+        payload: {
+          ...fixtures.makeUserQuestionPayload(),
+          questions: fixtures
+            .makeUserQuestionPayload()
+            .questions.map((question) => ({
+              ...question,
+              options: question.options?.map((option) => ({
+                ...option,
+                preview: `Preview ${option.label}`,
+              })),
+            })),
+        },
         resolution: {
           kind: "user_answer",
           answers: {
@@ -50,6 +61,8 @@ describe("bb thread interactions command output", () => {
     expect(lines).toContain("  Questions:");
     expect(lines).toContain("    - Path: Which deployment path?");
     expect(lines).toContain("      Options: Staging, Production");
+    expect(lines).toContain("      Preview (Staging): Preview Staging");
+    expect(lines).toContain("      Preview (Production): Preview Production");
     expect(lines).toContain("      Free text: allowed");
     expect(lines).toContain("Answers:");
     expect(lines).toContain(

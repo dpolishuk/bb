@@ -725,6 +725,8 @@ const INTENTIONAL_OPTIONAL_HOST_DAEMON_FIELDS: Record<string, string> = {
     "a user question omits options when it takes free text only; absence is the question's shape, not missing choices.",
   "hostDaemonInteractiveRequestSchema.interaction.payload.questions.options.description":
     "a question option carries a description only when its label needs a gloss; absence means the label stands alone.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.questions.options.preview":
+    "a question option carries a preview only when the provider supplied one; absence means the option has no separate preview.",
   "hostDaemonInteractiveRequestSchema.interaction.payload.questions.shortLabel":
     "a user question omits shortLabel when its prompt is short enough to title the row itself.",
   "hostDaemonOnlineRpcCommandSchema.provider.declaredRoots.commands.project.skipIfManifest":
@@ -2866,6 +2868,54 @@ describe("host-daemon command schemas", () => {
 });
 
 describe("host-daemon session schemas", () => {
+  it("keeps protocol 293 question requests compatible with and without previews", () => {
+    const request = {
+      sessionId: "session_123",
+      interaction: {
+        threadId: "thr_123",
+        turnId: "turn_123",
+        providerId: "acp-grok",
+        providerThreadId: "provider-thread-123",
+        providerRequestId: "request-123",
+        payload: {
+          kind: "user_question",
+          questions: [
+            {
+              id: "question-1",
+              prompt: "Choose an option",
+              multiSelect: false,
+              options: [{ value: "alpha", label: "Alpha" }],
+              allowFreeText: false,
+              required: true,
+            },
+          ],
+        },
+      },
+    };
+    expect(hostDaemonInteractiveRequestSchema.parse(request)).toEqual(request);
+
+    const preview = "Preview 😀 مراجعة";
+    const parsed = hostDaemonInteractiveRequestSchema.parse({
+      ...request,
+      interaction: {
+        ...request.interaction,
+        payload: {
+          ...request.interaction.payload,
+          questions: [
+            {
+              ...request.interaction.payload.questions[0],
+              options: [{ value: "alpha", label: "Alpha", preview }],
+            },
+          ],
+        },
+      },
+    });
+    expect(
+      parsed.interaction.payload.kind === "user_question" &&
+        parsed.interaction.payload.questions[0]?.options?.[0]?.preview,
+    ).toBe(preview);
+  });
+
   it("rejects the deleted host type from enrolment and session payloads", () => {
     expect(
       hostDaemonEnrollRequestSchema.safeParse({

@@ -325,7 +325,7 @@ describe("first-party provider plugins", () => {
             supportsThreadArchive: false,
             supportsThreadRename: false,
             supportsServiceTier: true,
-            supportsNativeUserQuestion: false,
+            supportsNativeUserQuestion: true,
             permissionModes: ["accept-edits", "full"],
             supportsFork: false,
             supportsSessionRewind: false,

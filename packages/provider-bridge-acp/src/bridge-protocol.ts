@@ -107,6 +107,7 @@ export const ACP_PROMPT_INTERRUPTED_METHOD = "acp/prompt/interrupted";
 export const ACP_COMPACTION_STARTED_METHOD = "acp/compaction/started";
 export const ACP_COMPACTION_COMPLETED_METHOD = "acp/compaction/completed";
 export const ACP_UPDATE_METHOD = "acp/update";
+export const ACP_CAPABILITIES_SNAPSHOT_METHOD = "acp/capabilities/snapshot";
 export const ACP_FS_WRITE_METHOD = "acp/fs/write";
 export const ACP_WARNING_METHOD = "acp/warning";
 

@@ -280,6 +280,9 @@ describe("acpProviderDeclaration", () => {
     );
 
     expect(byId.get("acp-grok")?.capabilities.fork).toBe("none");
+    expect(byId.get("acp-grok")?.capabilities.supportsNativeUserQuestion).toBe(
+      true,
+    );
     expect(byId.get("acp-opencode")?.capabilities.fork).toBe("tip");
     expect(byId.get("acp-grok")?.experimental_bridgeOptions).toMatchObject({
       acpDialect: "grok",

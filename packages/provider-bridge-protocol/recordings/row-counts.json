@@ -11,6 +11,42 @@
     "unhandled": 0,
     "grammarDrops": 0
   },
+  "acp-grok/auth": {
+    "events": 6,
+    "rows": 1,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/capability-discovery": {
+    "events": 0,
+    "rows": 0,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/commands-skills": {
+    "events": 20,
+    "rows": 3,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/models": {
+    "events": 22,
+    "rows": 3,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/prompts": {
+    "events": 3,
+    "rows": 0,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
+  "acp-grok/session-metadata": {
+    "events": 11,
+    "rows": 2,
+    "unhandled": 0,
+    "grammarDrops": 0
+  },
   "acp-grok/model-list": {
     "events": 0,
     "rows": 0,

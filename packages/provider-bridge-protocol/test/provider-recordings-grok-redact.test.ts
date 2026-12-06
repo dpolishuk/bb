@@ -1,0 +1,629 @@
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
+const REDACT_SCRIPT = fileURLToPath(
+  new URL("../../../scripts/provider-recordings/redact.mjs", import.meta.url),
+);
+const tempRoots: string[] = [];
+
+function tempRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "bb-grok-redact-"));
+  tempRoots.push(root);
+  return root;
+}
+
+function writeRecording(dir: string, messages: unknown[]): void {
+  mkdirSync(dir, { recursive: true });
+  const entries = messages.map((message, index) =>
+    JSON.stringify({
+      ts: index + 1,
+      run: 1,
+      seq: index + 1,
+      dir: "provider→bridge",
+      line: JSON.stringify(message),
+    }),
+  );
+  writeFileSync(join(dir, "provider→bridge.ndjson"), `${entries.join("\n")}\n`);
+}
+
+function readMessages(dir: string): unknown[] {
+  return readFileSync(join(dir, "provider→bridge.ndjson"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(JSON.parse(line).line));
+}
+
+function redact(inDir: string, outDir: string, home = "/home/tester"): string {
+  return execFileSync(
+    process.execPath,
+    [REDACT_SCRIPT, inDir, outDir, "--home", home],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+}
+
+afterEach(() => {
+  for (const root of tempRoots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+describe("Grok recording redaction", () => {
+  it("redacts_all_mcp_environment_values_and_nested_extension_secrets", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    writeRecording(input, [
+      {
+        jsonrpc: "2.0",
+        method: "_x.ai/mcp/servers_updated",
+        params: {
+          servers: [
+            {
+              name: "safe-server",
+              env: {
+                REGION: "private-region-value",
+                XAI_API_KEY: "private-api-key-value",
+              },
+              authorization: "private-authorization-value",
+              nested: [
+                { cookie: "private-cookie-value", safe: "visible-value" },
+              ],
+            },
+          ],
+          modelState: {
+            availableModels: [{ modelId: "grok-test" }],
+          },
+        },
+      },
+    ]);
+
+    redact(input, output);
+    const text = readFileSync(join(output, "provider→bridge.ndjson"), "utf8");
+    for (const secret of [
+      "private-region-value",
+      "private-api-key-value",
+      "private-authorization-value",
+      "private-cookie-value",
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).toContain("safe-server");
+    expect(text).toContain("visible-value");
+    expect(text).toContain("grok-test");
+    expect(text).toContain("REDACTED");
+  });
+
+  it("redacts_user_content_without_destroying_capability_metadata", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    writeRecording(input, [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/prompt",
+        params: {
+          prompt: [{ type: "text", text: "private-user-prompt" }],
+          rawInput: { text: "private-tool-input" },
+          rawOutput: { content: "private-tool-output" },
+          modelState: {
+            availableModels: [
+              {
+                modelId: "grok-test",
+                _meta: {
+                  totalContextTokens: 256_000,
+                  reasoningEfforts: [{ id: "high", name: "High" }],
+                },
+              },
+            ],
+          },
+          availableCommands: [
+            { name: "compact", description: "Compact the session" },
+          ],
+        },
+      },
+    ]);
+
+    redact(input, output);
+    const text = readFileSync(join(output, "provider→bridge.ndjson"), "utf8");
+    for (const secret of [
+      "private-user-prompt",
+      "private-tool-input",
+      "private-tool-output",
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).toContain("REDACTED_TEXT");
+    expect(readMessages(output)).toMatchObject([
+      {
+        params: {
+          modelState: {
+            availableModels: [
+              {
+                modelId: "grok-test",
+                _meta: {
+                  totalContextTokens: 256_000,
+                  reasoningEfforts: [{ id: "high", name: "High" }],
+                },
+              },
+            ],
+          },
+          availableCommands: [
+            { name: "compact", description: "Compact the session" },
+          ],
+        },
+      },
+    ]);
+  });
+
+  it("redacts_auth_secrets_and_keeps_synthetic_method_ids", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const first = join(root, "first");
+    const second = join(root, "second");
+    writeRecording(input, [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "authenticate",
+        params: {
+          methodId: "cached_token",
+          _meta: { headless: true },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "authenticate",
+        params: { methodId: "xai.api_key" },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "session/new",
+        params: {
+          env: {
+            XAI_API_KEY: "xai-private-key-value-1234567890",
+            REGION: "private-region-value",
+            nested: {
+              authorization: "Bearer private-auth-header-value",
+              cachedToken: "cache_private_token_value_123456",
+            },
+          },
+          note: "saw xai-private-key-value-1234567890 in a log",
+          headers: {
+            Authorization: "Bearer private-auth-header-value",
+          },
+        },
+      },
+    ]);
+
+    redact(input, first);
+    redact(first, second);
+    const text = readFileSync(join(first, "provider→bridge.ndjson"), "utf8");
+    for (const secret of [
+      "xai-private-key-value-1234567890",
+      "private-region-value",
+      "private-auth-header-value",
+      "cache_private_token_value_123456",
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).toContain("cached_token");
+    expect(text).toContain("xai.api_key");
+    expect(text).toContain("REDACTED");
+    expect(readFileSync(join(second, "provider→bridge.ndjson"), "utf8")).toBe(
+      text,
+    );
+  });
+
+  it("redaction_is_idempotent_for_grok_extension_records", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const first = join(root, "first");
+    const second = join(root, "second");
+    writeRecording(input, [
+      {
+        method: "session/update",
+        params: {
+          text: "private text",
+          env: { REGION: "private region" },
+          availableCommands: [{ name: "compact" }],
+        },
+      },
+    ]);
+
+    redact(input, first);
+    redact(first, second);
+    expect(readFileSync(join(second, "provider→bridge.ndjson"), "utf8")).toBe(
+      readFileSync(join(first, "provider→bridge.ndjson"), "utf8"),
+    );
+  });
+
+  it("unicode_truncation_never_emits_lone_surrogates", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    writeRecording(input, [
+      { note: `${"a".repeat(1_399)}😀${"b".repeat(3_000)}` },
+    ]);
+
+    redact(input, output);
+    const text = readFileSync(join(output, "provider→bridge.ndjson"), "utf8");
+    expect(text).toContain("😀");
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(index + 1);
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true);
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        const previous = text.charCodeAt(index - 1);
+        expect(previous >= 0xd800 && previous <= 0xdbff).toBe(true);
+      }
+    }
+  });
+
+  it("malformed_ndjson_publishes_no_output", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    mkdirSync(input);
+    writeFileSync(join(input, "provider→bridge.ndjson"), "not-json\n");
+
+    const result = spawnSync(
+      process.execPath,
+      [REDACT_SCRIPT, input, output, "--home", "/home/tester"],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+    expect(result.status).not.toBe(0);
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it("survivor_sweep_publishes_no_output", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    mkdirSync(input);
+    writeFileSync(join(input, "raw.txt"), `ghp_${"a".repeat(36)}`);
+
+    const result = spawnSync(
+      process.execPath,
+      [REDACT_SCRIPT, input, output, "--home", "/home/tester"],
+      { encoding: "utf8", timeout: 15_000 },
+    );
+    expect(result.status).not.toBe(0);
+    expect(existsSync(output)).toBe(false);
+  });
+
+  it("large_grok_catalog_is_bounded_and_completes", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    writeRecording(input, [
+      {
+        availableCommands: Array.from({ length: 10_000 }, (_, index) => ({
+          name: `command-${index}`,
+          description: "Synthetic command",
+        })),
+        text: "x".repeat(2 * 1024 * 1024),
+      },
+    ]);
+
+    redact(input, output);
+    const text = readFileSync(join(output, "provider→bridge.ndjson"), "utf8");
+    expect(Buffer.byteLength(text)).toBeLessThan(1_000_000);
+    expect(() => readMessages(output)).not.toThrow();
+    expect(text).toContain("command-9999");
+  }, 15_000);
+
+  it("parallel_redactions_do_not_share_patterns_or_output", async () => {
+    const root = tempRoot();
+    const runs = (["alpha", "beta"] as const).map((name) => {
+      const input = join(root, `${name}-input`);
+      const output = join(root, `${name}-output`);
+      const home = `/home/${name}`;
+      writeRecording(input, [
+        {
+          cwd: `${home}/private-workspace`,
+          env: { TOKEN: `${name}-private-token` },
+        },
+      ]);
+      return { input, output, home, name };
+    });
+
+    await Promise.all(
+      runs.map(({ input, output, home }) =>
+        execFileAsync(
+          process.execPath,
+          [REDACT_SCRIPT, input, output, "--home", home],
+          { timeout: 15_000 },
+        ),
+      ),
+    );
+
+    for (const { output, name } of runs) {
+      const text = readFileSync(join(output, "provider→bridge.ndjson"), "utf8");
+      expect(text).toContain("/home/user");
+      expect(text).not.toContain(`/home/${name}`);
+      expect(text).not.toContain(`${name}-private-token`);
+      expect(readdirSync(output)).toEqual(["provider→bridge.ndjson"]);
+    }
+  });
+
+  it("redacts private grok question text and keeps the synthetic fixture", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    const second = join(root, "second");
+    writeRecording(input, [
+      {
+        jsonrpc: "2.0",
+        method: "_x.ai/ask_user_question",
+        params: {
+          questions: [
+            {
+              question: "Choose synthetic option",
+              options: [
+                {
+                  label: "Alpha",
+                  description: "First synthetic choice",
+                  preview: "PREVIEW_ALPHA",
+                },
+              ],
+            },
+            {
+              question: "confidential customer question",
+              options: [
+                {
+                  label: "Ship",
+                  description: "confidential option description",
+                  preview: "SELECT * FROM secrets",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        method: "interaction/request",
+        params: {
+          payload: {
+            kind: "user_question",
+            questions: [
+              {
+                prompt: "Choose synthetic option",
+                shortLabel: "Question 1",
+                options: [
+                  {
+                    description: "Second synthetic choice",
+                    preview: "PREVIEW_BETA",
+                  },
+                  {
+                    description: "confidential runtime description",
+                    preview: "confidential runtime preview",
+                  },
+                ],
+              },
+              { prompt: "confidential runtime prompt" },
+            ],
+          },
+        },
+      },
+    ]);
+
+    redact(input, output);
+    const redacted = readFileSync(
+      join(output, "provider→bridge.ndjson"),
+      "utf8",
+    );
+    expect(redacted).toContain("Choose synthetic option");
+    expect(redacted).toContain("First synthetic choice");
+    expect(redacted).toContain("Second synthetic choice");
+    expect(redacted).toContain("PREVIEW_ALPHA");
+    expect(redacted).toContain("PREVIEW_BETA");
+    expect(redacted).not.toContain("confidential customer question");
+    expect(redacted).not.toContain("confidential option description");
+    expect(redacted).not.toContain("SELECT * FROM secrets");
+    expect(redacted).not.toContain("confidential runtime description");
+    expect(redacted).not.toContain("confidential runtime preview");
+    expect(redacted).not.toContain("confidential runtime prompt");
+    expect(readMessages(output)).toEqual(
+      expect.arrayContaining([
+        {
+          jsonrpc: "2.0",
+          method: "_x.ai/ask_user_question",
+          params: {
+            questions: [
+              {
+                question: "Choose synthetic option",
+                options: [
+                  {
+                    label: "Alpha",
+                    description: "First synthetic choice",
+                    preview: "PREVIEW_ALPHA",
+                  },
+                ],
+              },
+              {
+                question: "REDACTED_TEXT",
+                options: [
+                  {
+                    label: "Ship",
+                    description: "REDACTED_TEXT",
+                    preview: "REDACTED_TEXT",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          method: "interaction/request",
+          params: {
+            payload: {
+              kind: "user_question",
+              questions: [
+                {
+                  prompt: "Choose synthetic option",
+                  shortLabel: "Question 1",
+                  options: [
+                    {
+                      description: "Second synthetic choice",
+                      preview: "PREVIEW_BETA",
+                    },
+                    {
+                      description: "REDACTED_TEXT",
+                      preview: "REDACTED_TEXT",
+                    },
+                  ],
+                },
+                { prompt: "REDACTED_TEXT" },
+              ],
+            },
+          },
+        },
+      ]),
+    );
+    redact(output, second);
+    expect(readFileSync(join(second, "provider→bridge.ndjson"), "utf8")).toBe(
+      redacted,
+    );
+  });
+
+  it("redacts returned question answers and keeps the synthetic fixture", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    const second = join(root, "second");
+    writeRecording(input, [
+      {
+        jsonrpc: "2.0",
+        id: 1001,
+        result: {
+          outcome: "accepted",
+          answers: { "Choose synthetic option": "Alpha" },
+          annotations: {
+            "Choose synthetic option": { preview: "PREVIEW_ALPHA" },
+          },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1002,
+        result: {
+          outcome: "accepted",
+          answers: { "confidential customer question": "Ship the secret" },
+          annotations: {
+            "confidential customer question": {
+              notes: "private user feedback",
+              preview: "SELECT * FROM secrets",
+            },
+          },
+        },
+      },
+    ]);
+
+    redact(input, output);
+    const redacted = readFileSync(
+      join(output, "provider→bridge.ndjson"),
+      "utf8",
+    );
+    expect(redacted).toContain("Choose synthetic option");
+    expect(redacted).toContain("Alpha");
+    expect(redacted).toContain("PREVIEW_ALPHA");
+    expect(redacted).not.toContain("confidential customer question");
+    expect(redacted).not.toContain("Ship the secret");
+    expect(redacted).not.toContain("private user feedback");
+    expect(redacted).not.toContain("SELECT * FROM secrets");
+    expect(readMessages(output)).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: 1001,
+        result: {
+          outcome: "accepted",
+          answers: { "Choose synthetic option": "Alpha" },
+          annotations: {
+            "Choose synthetic option": { preview: "PREVIEW_ALPHA" },
+          },
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1002,
+        result: {
+          outcome: "accepted",
+          answers: { REDACTED_TEXT: "REDACTED_TEXT" },
+          annotations: {
+            REDACTED_TEXT: {
+              notes: "REDACTED_TEXT",
+              preview: "REDACTED_TEXT",
+            },
+          },
+        },
+      },
+    ]);
+    redact(output, second);
+    expect(readFileSync(join(second, "provider→bridge.ndjson"), "utf8")).toBe(
+      redacted,
+    );
+  });
+
+  it("redacts normalized user answers except synthetic fixture values", () => {
+    const root = tempRoot();
+    const input = join(root, "input");
+    const output = join(root, "output");
+    const second = join(root, "second");
+    const answer = (answers: Record<string, unknown>) => ({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { kind: "user_answer", answers },
+    });
+    writeRecording(input, [
+      answer({ "question-1": { selected: ["Alpha"] } }),
+      answer({
+        "question-1": {
+          selected: ["Private option label"],
+          freeText: "private feedback about the repository",
+        },
+        "question-2": { selected: [], freeText: "First synthetic choice" },
+      }),
+    ]);
+
+    expect(redact(input, output)).toContain("0 survivors");
+    const redacted = readFileSync(
+      join(output, "provider→bridge.ndjson"),
+      "utf8",
+    );
+    expect(redacted).not.toContain("private");
+    expect(redacted).not.toContain("Private");
+    expect(readMessages(output)).toEqual([
+      answer({ "question-1": { selected: ["Alpha"] } }),
+      answer({
+        "question-1": {
+          selected: ["REDACTED_TEXT"],
+          freeText: "REDACTED_TEXT",
+        },
+        "question-2": { selected: [], freeText: "First synthetic choice" },
+      }),
+    ]);
+    redact(output, second);
+    expect(readFileSync(join(second, "provider→bridge.ndjson"), "utf8")).toBe(
+      redacted,
+    );
+  });
+});

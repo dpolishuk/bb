@@ -568,6 +568,25 @@ function agentLaunches(requestLog: string): {
   };
 }
 
+function acpMethodOrder(path: string): string[] {
+  return loggedAcpRequests(path).flatMap((request) =>
+    request.method === undefined ? [] : [request.method],
+  );
+}
+
+function sessionPromptBlocks(path: string): unknown[] {
+  const request = loggedAcpRequests(path).find(
+    (item) => item.method === "session/prompt",
+  );
+  const prompt = request?.params?.["prompt"];
+  return Array.isArray(prompt) ? prompt : [];
+}
+
+const ONE_PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
 async function advanceBusyQuietTimer(): Promise<void> {
   await waitFor(
     () => (vi.getTimerCount() > 0 ? true : undefined),
@@ -5862,6 +5881,304 @@ describe("acp bridge", () => {
       code: -32602,
       message: expect.stringContaining("acpLaunchSpec"),
     });
+  });
+  it("keeps Grok capability snapshots independent across concurrent sessions", async () => {
+    const first = await startThread({
+      dialectId: "grok",
+      envVars: { FAKE_ACP_GROK_CAPABILITIES: "1" },
+    });
+    const second = await startThread({ dialectId: "grok" });
+
+    const firstNotification = messagesForThread(first.bbThreadId).find(
+      (message) => message.method === "acp/capabilities/snapshot",
+    );
+    const secondNotification = messagesForThread(second.bbThreadId).find(
+      (message) => message.method === "acp/capabilities/snapshot",
+    );
+
+    expect(firstNotification?.params).toMatchObject({
+      threadId: first.bbThreadId,
+      capabilities: {
+        models: [
+          {
+            modelId: "grok-test",
+            totalContextTokens: 500_000,
+            supportsReasoningEffort: true,
+            reasoningEffort: "high",
+            reasoningEfforts: [
+              { id: "xhigh", name: "Extra High" },
+              { id: "high", name: "High", default: true },
+              { id: "medium" },
+            ],
+          },
+        ],
+        commands: [
+          { name: "compact", description: "Compact the session" },
+          { name: "goal", inputHint: "Describe the goal" },
+        ],
+        cancelRewind: true,
+        sessionRecap: true,
+        fsNotify: true,
+      },
+    });
+    expect(secondNotification?.params).toMatchObject({
+      threadId: second.bbThreadId,
+      capabilities: {
+        models: [],
+        commands: [],
+        cancelRewind: false,
+        sessionRecap: false,
+        fsNotify: false,
+      },
+    });
+
+    await stopThread(first.providerThreadId);
+    expect(
+      messagesForThread(second.bbThreadId).filter(
+        (message) => message.method === "acp/capabilities/snapshot",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("grok_models_context_window_tracks_selected_model", async () => {
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_MODEL_CONFIG: "1",
+      },
+    };
+    const { bbThreadId, providerThreadId } = await startThread({
+      ...launch,
+      model: "fake/default",
+    });
+
+    expect(
+      await completeTurnWith(
+        providerThreadId,
+        "echo-selected-model",
+        executionOptions({
+          model: "fake/strong",
+          providerOptions: launchProviderOptions(launch),
+        }),
+      ),
+    ).toBe("selected-model:fake/strong");
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 0, size: 500_000 },
+      { used: 17_504, size: 256_000 },
+    ]);
+  });
+
+  it("grok_models_missing_context_window_clears_stale_size", async () => {
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_GROK_CONTEXT: "1",
+        FAKE_ACP_GROK_CONTEXT_MISSING_MODEL: "fake/strong",
+        FAKE_ACP_MODEL_CONFIG: "1",
+      },
+    };
+    const { bbThreadId, providerThreadId } = await startThread({
+      ...launch,
+      model: "fake/default",
+    });
+
+    await completeTurnWith(
+      providerThreadId,
+      "switch-to-unknown-window",
+      executionOptions({
+        model: "fake/strong",
+        providerOptions: launchProviderOptions(launch),
+      }),
+    );
+    expect(contextWindowDeltasFor(bbThreadId)).toEqual([
+      { used: 0, size: 500_000 },
+      { used: null, size: null },
+    ]);
+  });
+
+  it("grok_models_unsupported_effort_rejects_without_mutation", async () => {
+    const promptLog = join(workspaceDir, "unsupported-effort-prompts.jsonl");
+    const launch: AgentLaunchArgs = {
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_MODEL_CONFIG: "1",
+        FAKE_ACP_UNMAPPED_REASONING_CONFIG: "1",
+        FAKE_ACP_PROMPT_LOG: promptLog,
+      },
+    };
+    const { providerThreadId } = await startThread({
+      ...launch,
+      model: "fake/default",
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-effort", mentions: [] }],
+      options: executionOptions({
+        model: "fake/default",
+        reasoningLevel: "low",
+        providerOptions: launchProviderOptions(launch),
+      }),
+    });
+
+    expect((await waitForResponse(turnId)).error?.message).toContain(
+      'Reasoning level "low" is not supported',
+    );
+    expect(loggedPrompts(promptLog)).toEqual([]);
+    expect(
+      await completeTurnWith(
+        providerThreadId,
+        "echo-selected-effort",
+        executionOptions({
+          model: "fake/default",
+          providerOptions: launchProviderOptions(launch),
+        }),
+      ),
+    ).toBe("selected-effort:none");
+  });
+  it("grok_data_url_image_is_inlined_and_remote_url_is_not_fetched", async () => {
+    const requestLog = join(workspaceDir, "grok-data-url.jsonl");
+    const dataUrl = `data:image/png;base64,${ONE_PIXEL_PNG.toString("base64")}`;
+    const remoteUrl = "https://example.com/prompt-image.png";
+    const { providerThreadId } = await startThread({
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_PROMPT_IMAGE: "1",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [
+        { type: "text", text: "look", mentions: [] },
+        { type: "image", url: dataUrl },
+        { type: "image", url: remoteUrl },
+      ],
+    });
+    expect((await waitForResponse(turnId)).error).toBeUndefined();
+    await waitForTurnCompleted();
+
+    const prompt = sessionPromptBlocks(requestLog);
+    expect(prompt).toContainEqual({
+      type: "image",
+      data: ONE_PIXEL_PNG.toString("base64"),
+      mimeType: "image/png",
+    });
+    expect(prompt).toContainEqual({
+      type: "text",
+      text: `[image attachment: ${remoteUrl}]`,
+    });
+    expect(
+      prompt.filter(
+        (block) =>
+          typeof block === "object" &&
+          block !== null &&
+          (block as { type?: string }).type === "image",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("grok_embedded_text_file_preserves_exact_unicode", async () => {
+    const filePath = join(workspaceDir, "note.txt");
+    const embedded = "EMBED_OK 😀 مراجعة";
+    writeFileSync(filePath, embedded);
+    const requestLog = join(workspaceDir, "grok-embedded.jsonl");
+    const { providerThreadId } = await startThread({
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_PROMPT_EMBEDDED: "1",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [
+        { type: "text", text: "read the file", mentions: [] },
+        { type: "localFile", path: filePath, name: "note.txt" },
+      ],
+    });
+    expect((await waitForResponse(turnId)).error).toBeUndefined();
+    await waitForTurnCompleted();
+
+    const prompt = sessionPromptBlocks(requestLog);
+    expect(prompt).toContainEqual({
+      type: "resource",
+      resource: {
+        uri: expect.stringMatching(/^file:\/\/.+\/note\.txt$/u),
+        mimeType: "text/plain",
+        text: embedded,
+      },
+    });
+    expect(JSON.stringify(prompt)).not.toContain("resource_link");
+  });
+
+  it("grok_oversized_binary_and_invalid_utf8_files_stay_links", async () => {
+    const bigPath = join(workspaceDir, "big.txt");
+    const binaryPath = join(workspaceDir, "blob.bin");
+    const badUtf8Path = join(workspaceDir, "bad.txt");
+    writeFileSync(bigPath, Buffer.alloc(64 * 1024 + 1, 97));
+    writeFileSync(binaryPath, Buffer.from([0, 1, 2, 255]));
+    writeFileSync(badUtf8Path, Buffer.from([0xc3, 0x28]));
+    const requestLog = join(workspaceDir, "grok-skip-inline.jsonl");
+    const { providerThreadId } = await startThread({
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_PROMPT_EMBEDDED: "1",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [
+        { type: "localFile", path: bigPath, name: "big.txt" },
+        { type: "localFile", path: binaryPath, name: "blob.bin" },
+        { type: "localFile", path: badUtf8Path, name: "bad.txt" },
+      ],
+    });
+    expect((await waitForResponse(turnId)).error).toBeUndefined();
+    await waitForTurnCompleted();
+    const serialized = JSON.stringify(sessionPromptBlocks(requestLog));
+    expect(serialized).not.toContain('resource":');
+    expect(serialized.match(/resource_link/gu)).toHaveLength(3);
+    expect(serialized).not.toContain("\uFFFD");
+  });
+
+  it("grok_auth_failure_then_success_recovers", async () => {
+    const failedLog = join(workspaceDir, "grok-auth-failed-once.jsonl");
+    const first = await startThreadResponse({
+      FAKE_ACP_AUTH_METHODS: "cached_token",
+      FAKE_ACP_AUTH_FAILURE_ONCE: "1",
+      FAKE_ACP_REQUEST_LOG: failedLog,
+    });
+    expect(first.result).toBeUndefined();
+    expect(first.error?.message).toContain("synthetic auth failure");
+    expect(acpMethodOrder(failedLog)).toEqual(["initialize", "authenticate"]);
+
+    const recoveredLog = join(workspaceDir, "grok-auth-recovered.jsonl");
+    const { providerThreadId } = await startThread({
+      dialectId: "grok",
+      envVars: {
+        FAKE_ACP_AUTH_METHODS: "cached_token",
+        FAKE_ACP_REQUEST_LOG: recoveredLog,
+      },
+    });
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-auth-method", mentions: [] }],
+    });
+    expect((await waitForResponse(turnId)).error).toBeUndefined();
+    await waitForTurnCompleted();
+    expect(agentMessageTexts()).toContain("auth-method:cached_token");
+    expect(acpMethodOrder(recoveredLog).slice(0, 3)).toEqual([
+      "initialize",
+      "authenticate",
+      "session/new",
+    ]);
+  });
+
+  it("grok_auth_disconnect_does_not_confirm_authentication", async () => {
+    const response = await startThreadResponse({
+      FAKE_ACP_AUTH_METHODS: "cached_token",
+      FAKE_ACP_EXIT_ON_AUTHENTICATE: "9",
+    });
+    expect(response.result).toBeUndefined();
+    expect(response.error?.message).toMatch(/exited \(code 9/u);
+    expect(response.error?.message).not.toContain("providerThreadId");
   });
 });
 
