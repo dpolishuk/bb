@@ -233,7 +233,6 @@ export type {
   PluginMentionItem as MentionItem,
   PluginMentionTrigger as MentionTrigger,
   PluginProviderActiveTurnDisplay as ProviderActiveTurnDisplay,
-  PluginProviderCapabilities as ProviderCapabilities,
   PluginProviderCompletedTurnDisplay as ProviderCompletedTurnDisplay,
   PluginProviderComposerAction as ProviderComposerAction,
   PluginProviderExtensionKindDeclaration as ProviderExtensionKindDeclaration,
@@ -255,6 +254,7 @@ export type {
   DispatchContext,
   HttpRouteOptions,
   MentionSearchContext,
+  ProviderCapabilities,
   ProviderDeclaration,
   ProviderOptionDescriptor,
 } from "@get-bb/plugin-sdk/internal/graph-types";

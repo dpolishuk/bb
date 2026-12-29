@@ -37,13 +37,18 @@ export type ProviderServerBridge = Plain<ReturnType<V1ServerBridge>>;
 export type ProviderServerBridgeFactory = (
   ...args: Parameters<V1ServerBridge>
 ) => ProviderServerBridge;
+export type ProviderCapabilities = Plain<
+  PluginProviderDeclaration["capabilities"]
+>;
 export type ProviderDeclaration = Omit<
   Plain<PluginProviderDeclaration>,
+  | "capabilities"
   | "serverBridge"
   | "serviceTiers"
   | "reasoningLevels"
   | "internal_DO_NOT_USE_guidedSignIn"
 > & {
+  capabilities: ProviderCapabilities;
   /**
    * The provider's login command prints a link, and a code when it needs one, so
    * bb's first-run setup can show them. Otherwise the setup opens a terminal.

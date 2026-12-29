@@ -162,10 +162,18 @@ describe("a provider that a plugin registers", () => {
           );
           const first = providers.register({
             ...agent,
+            capabilities: {
+              ...agent.capabilities,
+              supportsSubagentMessaging: true,
+            },
             visibility: "installed",
           });
           expect(registered).toMatchObject([
-            { id: agent.id, experimental_visibility: "installed" },
+            {
+              id: agent.id,
+              capabilities: { experimental_supportsSubagentMessaging: true },
+              experimental_visibility: "installed",
+            },
           ]);
           expect(() => bb.providers.register(agent)).toThrow(
             "already registered",

@@ -82,7 +82,7 @@ export function acpProviderDeclaration(
         ? { supportsNativeUserQuestion: true }
         : {}),
       ...(agent.supportsSubagentMessaging === true
-        ? { experimental_supportsSubagentMessaging: true }
+        ? { supportsSubagentMessaging: true }
         : {}),
       reasoningLevels:
         agent.reasoningLevels === undefined

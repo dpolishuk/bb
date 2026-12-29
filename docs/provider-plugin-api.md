@@ -98,6 +98,11 @@ bb.providers.register({
 // => { dispose(): void }
 ```
 
+Providers using `@get-bb/plugin/server` set `capabilities.supportsSubagentMessaging`
+to enable messages to running subagents and cancellation. The registration
+adapter translates this to the `experimental_supportsSubagentMessaging` field
+in the V1 example above. Omitting it or setting it to `false` hides both controls.
+
 Each `model/list` entry may carry `supportedServiceTiers: [{ id, label?,
 description? }]`, the tiers that model accepts besides `default`. bb offers
 only the ids the declaration also lists, preferring the entry's label and
