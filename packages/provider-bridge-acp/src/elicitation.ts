@@ -46,6 +46,7 @@ interface AcpElicitationChoice {
   value: string;
   label: string;
   description?: string;
+  preview?: string;
 }
 
 export interface AcpElicitationPresentation {
@@ -96,10 +97,12 @@ function readChoices(schema: AcpJsonObject): AcpElicitationChoice[] | null {
         return null;
       }
       const description = readString(entry, "description")?.trim();
+      const preview = readString(entry, "preview");
       choices.push({
         value: entry["const"],
         label: readString(entry, "title") ?? entry["const"],
         ...(description ? { description } : {}),
+        ...(preview !== undefined ? { preview } : {}),
       });
     }
     return choices.length > 0 ? choices : null;

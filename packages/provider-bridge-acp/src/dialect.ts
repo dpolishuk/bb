@@ -372,6 +372,7 @@ const grokAskUserQuestionParamsSchema = z
                   .object({
                     label: z.string().min(1),
                     description: z.string().optional(),
+                    preview: z.string().optional(),
                   })
                   .passthrough(),
               )
@@ -406,6 +407,7 @@ function grokQuestionField(question: GrokQuestion): Record<string, unknown> {
       const: option.label,
       title: option.label,
       ...(option.description ? { description: option.description } : {}),
+      ...(option.preview !== undefined ? { preview: option.preview } : {}),
     })),
     ...(grokQuestionHasOther(question)
       ? [{ const: GROK_OTHER_CHOICE, title: "Other" }]

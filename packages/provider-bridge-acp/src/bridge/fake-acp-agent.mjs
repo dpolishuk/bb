@@ -1171,14 +1171,22 @@ async function handlePrompt(message) {
           question: "Tabs or spaces?",
           options: [
             { id: "tabs", label: "tabs", description: "" },
-            { id: "spaces", label: "spaces", description: "Four of them" },
+            {
+              id: "spaces",
+              label: "spaces",
+              description: "Four of them",
+              preview: "    indented\n",
+            },
           ],
           multiSelect: false,
         },
         {
           id: "langs",
           question: "Which languages?",
-          options: [{ label: "Rust" }, { label: "Go" }],
+          options: [
+            { label: "Rust", preview: "fn main() {}" },
+            { label: "Go" },
+          ],
           multiSelect: true,
         },
       ],
