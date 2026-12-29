@@ -1698,7 +1698,6 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         if (!currentConfig) {
           throw new Error(`No runtime configuration for thread ${threadId}`);
         }
-        recordThreadExecutionOptions({ threadId, options: execOpts });
         const providerThreadId = requireProviderThreadId(threadId);
         const adapterCommand: AdapterCommand = {
           type: kind === "tell" ? "subagent/tell" : "subagent/cancel",
