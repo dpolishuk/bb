@@ -80,6 +80,7 @@ export function providerService(
       signal.throwIfAborted();
       const {
         bridgeOptions,
+        capabilities: { supportsSubagentMessaging, ...capabilities },
         visibility,
         placement,
         serverBridge,
@@ -94,6 +95,12 @@ export function providerService(
       } = declaration;
       return registrar.register({
         ...rest,
+        capabilities: {
+          ...capabilities,
+          ...(supportsSubagentMessaging !== undefined && {
+            experimental_supportsSubagentMessaging: supportsSubagentMessaging,
+          }),
+        },
         ...(serviceTiers && { serviceTiers: serviceTiers.map(nativeOption) }),
         ...(reasoningLevels && {
           reasoningLevels: reasoningLevels.map(nativeOption),

@@ -1755,7 +1755,9 @@ Pre-session declaration that the provider can take a message to, or cancel,
 a running subagent from outside the spawning turn. Set it only when that is
 true. Absence and `false` both leave the controls hidden. `bb.providers.register`
 stores the flag through `validatePluginProviderDeclaration`, which keeps it
-only when it is `true`. The server projects that same flag onto
+only when it is `true`. The `@get-bb/plugin/server` API exposes the plain name
+`supportsSubagentMessaging` and translates it to the V1 name on registration.
+The server projects that same flag onto
 `ProviderCapabilities.supportsSubagentMessaging`. Thread detail, the plugin
 thread chat, and the subagent action controls read the projected capability
 and are the only surfaces that show the message and cancel controls.
@@ -1764,8 +1766,8 @@ Docs: [provider-plugin-api.md](provider-plugin-api.md) §1.
 
 **Audit before stabilizing.** Confirm the fact stays a declaration rather
 than a handshake-only capability, and that absence and `false` stay hidden.
-Rename it to `supportsSubagentMessaging` project-wide so the declaration
-matches the domain capability, and delete this entry in that change.
+Rename the V1 field to `supportsSubagentMessaging`, remove the translation
+in the registration adapter and delete this entry in that change.
 
 ## `experimental_nativeRootsHostContract` (`@get-bb/plugin-sdk/host`)
 

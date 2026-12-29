@@ -44,6 +44,7 @@ export type {
 } from "../terminals.js";
 export type { Interaction, Interactions } from "../interactions.js";
 export type {
+  ProviderCapabilities,
   ProviderDeclaration,
   ProviderServerBridge,
   ProviderServerBridgeFactory,

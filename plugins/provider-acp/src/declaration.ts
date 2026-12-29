@@ -79,7 +79,7 @@ export function acpProviderDeclaration(
         ? { supportsManualCompaction: true }
         : {}),
       ...(agent.supportsSubagentMessaging === true
-        ? { experimental_supportsSubagentMessaging: true }
+        ? { supportsSubagentMessaging: true }
         : {}),
       reasoningLevels:
         agent.reasoningLevels === undefined

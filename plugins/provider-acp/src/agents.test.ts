@@ -313,21 +313,21 @@ describe("acpProviderDeclaration", () => {
       },
     };
     expect(acpProviderDeclaration(agent).capabilities).not.toHaveProperty(
-      "experimental_supportsSubagentMessaging",
+      "supportsSubagentMessaging",
     );
     expect(
       acpProviderDeclaration({ ...agent, supportsSubagentMessaging: false })
         .capabilities,
-    ).not.toHaveProperty("experimental_supportsSubagentMessaging");
+    ).not.toHaveProperty("supportsSubagentMessaging");
     expect(
       acpProviderDeclaration({ ...agent, supportsSubagentMessaging: true })
-        .capabilities.experimental_supportsSubagentMessaging,
+        .capabilities.supportsSubagentMessaging,
     ).toBe(true);
     expect(
       KNOWN_ACP_AGENTS.every(
         (known) =>
           acpProviderDeclaration(known).capabilities
-            .experimental_supportsSubagentMessaging !== true,
+            .supportsSubagentMessaging !== true,
       ),
     ).toBe(true);
   });
