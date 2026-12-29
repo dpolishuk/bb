@@ -30,7 +30,7 @@ import type {
   UpdateInventoryMachine,
 } from "@/hooks/useUpdateInventory";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { makePluginListItem } from "@/test/fixtures/plugins";
+import { makePluginShellSummary } from "@/test/fixtures/plugins";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 
@@ -260,7 +260,7 @@ function machine(
 }
 
 function plugin(id: string) {
-  return makePluginListItem({
+  return makePluginShellSummary({
     id,
     name: id,
     version: "1.0.0",
@@ -305,6 +305,7 @@ function inventory(overrides: Partial<UpdateInventory>): UpdateInventory {
     desktopInfo: null,
     appUpdateAvailable: false,
     desktopUpdateReady: false,
+    mobileApp: null,
     machines: [],
     plugins: NO_PLUGIN_UPDATES,
     pluginAttentionCount: 0,
@@ -449,13 +450,38 @@ describe("SidebarUpdatesBadge", () => {
     expect(rowStates(card)).toEqual([["Codex1.0.0 → 1.1.0", "available"]]);
   });
 
+  it("keeps the nightly version in the heading and out of the restart action", async () => {
+    const version = "0.49.20-nightly.67890543298.2";
+    desktopState.isDesktop = true;
+    appUpdateState.status = appUpdateStatus({
+      support: { kind: "unsupported", reason: "desktop" },
+      desktopUpdateSupported: true,
+      autoUpdate: false,
+      available: {
+        behindSince: null,
+        channel: "nightly",
+        commit: null,
+        commitCount: null,
+        subjects: [],
+        version,
+      },
+    });
+    renderBadge({ desktopUpdateReady: true });
+
+    const card = await openCard();
+    const bb = within(card).getByRole("region", { name: "bb update" });
+    expect(within(bb).getByText(`bb ${version}`)).toBeTruthy();
+    const restart = within(bb).getByRole("button");
+    expect(restart.textContent).toBe("Restart bb now");
+  });
+
   it("restarts bb into the update from the card, asking first when threads run", async () => {
     appUpdateState.status = appUpdateStatus({ runningThreadCount: 2 });
     renderBadge({ appUpdateAvailable: true });
 
     const card = await openCard();
     fireEvent.click(
-      within(card).getByRole("button", { name: "Restart into bb 0.49.0 now" }),
+      within(card).getByRole("button", { name: "Restart bb now" }),
     );
     expect(applyAppUpdateMock).not.toHaveBeenCalled();
     const dialog = await screen.findByRole("dialog");
@@ -563,6 +589,37 @@ describe("SidebarUpdatesBadge", () => {
     expect(
       screen.getByRole("link", { name: "2 updates available" }),
     ).toBeTruthy();
+  });
+
+  it("asks an outdated mobile app to update until skipped, and stays quiet for a current one", async () => {
+    const outdated = {
+      platform: "android" as const,
+      label: "0.39.0 (build 400)",
+      androidVersionCode: 400,
+      downloadUrl: "https://example.test/bb-android.apk",
+      updateNeeded: true,
+    };
+    renderBadge({ mobileApp: { ...outdated, updateNeeded: false } });
+    expect(screen.queryByTestId("sidebar-update-button")).toBeNull();
+
+    setLive({ inventory: inventory({ mobileApp: outdated }) });
+    expect(
+      screen.getByRole("link", { name: "1 update available" }),
+    ).toBeTruthy();
+    const card = await openCard();
+    const section = within(card).getByRole("region", {
+      name: "bb app update",
+    });
+    expect(section.textContent).toContain("0.39.0 (build 400)");
+    expect(
+      within(section)
+        .getByRole("link", { name: "Get the latest app" })
+        .getAttribute("href"),
+    ).toBe("https://example.test/bb-android.apk");
+    expect(within(card).queryByRole("button", { name: /^Update / })).toBeNull();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Skip" }));
+    expect(screen.queryByTestId("sidebar-update-button")).toBeNull();
   });
 
   it("leaves provider CLI updates out of the button when the preference hides them", async () => {

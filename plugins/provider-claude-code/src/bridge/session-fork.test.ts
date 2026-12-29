@@ -5,19 +5,20 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   rmSync,
   writeFileSync,
   readFileSync,
   writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   claudeConfigDirectory,
   forkClaudeSession,
-  readClaudeForkBoundary,
+  readClaudeSessionMetadata,
 } from "./session-fork.js";
 
 const execFileAsync = promisify(execFile);
@@ -64,7 +65,7 @@ describe("forkClaudeSession", () => {
       "w",
     );
     let parentUuid: string | null = null;
-    for (let bytes = 0; bytes < 128 * 1024 * 1024; ) {
+    for (let bytes = 0; bytes < 128 * 1024 * 1024;) {
       const uuid = randomUUID();
       const line = `${JSON.stringify({
         type: "user",
@@ -112,7 +113,7 @@ console.log("caller still running with " + callerState.length + " entries");
   }, 30_000);
 });
 
-describe("readClaudeForkBoundary", () => {
+describe("readClaudeSessionMetadata", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -154,7 +155,7 @@ describe("readClaudeForkBoundary", () => {
     return { configDirectory, transcriptDir };
   }
 
-  it("returns null for a session that did not start as a fork", async () => {
+  it("distinguishes a non-fork transcript from a missing session", async () => {
     const sessionId = randomUUID();
     const { configDirectory } = writeTranscript({
       sessionId,
@@ -163,10 +164,10 @@ describe("readClaudeForkBoundary", () => {
     });
 
     await expect(
-      readClaudeForkBoundary(configDirectory, sessionId),
-    ).resolves.toBeNull();
+      readClaudeSessionMetadata(configDirectory, sessionId),
+    ).resolves.toEqual({ forkBoundary: null });
     await expect(
-      readClaudeForkBoundary(configDirectory, randomUUID()),
+      readClaudeSessionMetadata(configDirectory, randomUUID()),
     ).resolves.toBeNull();
   });
 
@@ -196,16 +197,52 @@ describe("readClaudeForkBoundary", () => {
       })}\n`,
     );
 
-    const boundary = await readClaudeForkBoundary(
+    const session = await readClaudeSessionMetadata(
       configDirectory,
       forkedSessionId,
     );
+    const boundary = session?.forkBoundary;
 
-    expect(boundary).not.toBeNull();
+    expect(boundary).toEqual(expect.any(String));
     expect(boundary! >= before && boundary! <= after).toBe(true);
     await expect(
-      readClaudeForkBoundary(configDirectory, sourceSessionId),
-    ).resolves.toBeNull();
+      readClaudeSessionMetadata(configDirectory, sourceSessionId),
+    ).resolves.toEqual({ forkBoundary: null });
+  });
+
+  it("finds a session among many project folders, skipping empty copies of it, and forks it beside the source", async () => {
+    const sourceSessionId = randomUUID();
+    const { configDirectory, transcriptDir } = writeTranscript({
+      sessionId: sourceSessionId,
+      texts: ["schedule a job", "scheduled"],
+      timestamps: ["2026-10-26T00:00:00.000Z", "2026-10-26T00:00:01.000Z"],
+    });
+    for (let index = 0; index < 60; index += 1) {
+      const projectDirectory = join(
+        configDirectory,
+        "projects",
+        `-tmp-project-${String(index).padStart(2, "0")}`,
+      );
+      mkdirSync(projectDirectory);
+      writeFileSync(join(projectDirectory, `${sourceSessionId}.jsonl`), "");
+    }
+
+    const forkedSessionId = await forkClaudeSession({
+      configDirectory,
+      sourceSessionId,
+      upToMessageId: undefined,
+    });
+
+    expect(
+      readdirSync(join(configDirectory, "projects")).filter((name) =>
+        readdirSync(join(configDirectory, "projects", name)).includes(
+          `${forkedSessionId}.jsonl`,
+        ),
+      ),
+    ).toEqual([basename(transcriptDir)]);
+    await expect(
+      readClaudeSessionMetadata(configDirectory, forkedSessionId),
+    ).resolves.toEqual({ forkBoundary: expect.any(String) });
   });
 });
 

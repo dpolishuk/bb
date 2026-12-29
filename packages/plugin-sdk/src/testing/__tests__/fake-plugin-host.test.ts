@@ -1503,6 +1503,148 @@ describe("agent tools", () => {
     ]);
   });
 
+  it("lists a tool source's tools per thread and routes a call of a listed name to it", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "gateway" });
+    await expect(
+      harness.behavior.experimental_resolveToolSource(configurationContext),
+    ).resolves.toEqual({ tools: [], namespaces: [] });
+    bb.agents.registerTool({
+      name: "taken",
+      description: "A registered tool.",
+      parameters: { type: "object", properties: {} },
+      execute: () => "registered",
+    });
+    bb.agents.experimental_registerToolSource({
+      list: (context) =>
+        context.provider.id === "pi"
+          ? null
+          : {
+              namespaces: [
+                { name: "docs", description: "Docs." },
+                { name: "empty", description: "No tools yet." },
+              ],
+              tools: [
+                {
+                  name: "docs__echo",
+                  description: "Echo.",
+                  inputSchema: { type: "object" },
+                  namespace: "docs",
+                },
+                {
+                  name: "taken",
+                  description: "Clash.",
+                  inputSchema: { type: "object" },
+                },
+                {
+                  name: "bad name",
+                  description: "Bad.",
+                  inputSchema: { type: "object" },
+                },
+              ],
+            },
+      execute: (name, params, ctx) =>
+        `${name} ${JSON.stringify(params)} ${ctx.threadId}`,
+    });
+    expect(() =>
+      bb.agents.experimental_registerToolSource({
+        list: () => null,
+        execute: () => "",
+      }),
+    ).toThrow("agent tool source is already registered");
+
+    await expect(
+      harness.behavior.experimental_resolveToolSource(configurationContext),
+    ).resolves.toEqual({
+      tools: [
+        {
+          name: "docs__echo",
+          description: "Echo.",
+          inputSchema: { type: "object" },
+          namespace: "docs",
+        },
+      ],
+      namespaces: [
+        { name: "docs", description: "Docs." },
+        { name: "empty", description: "No tools yet." },
+      ],
+    });
+    expect(harness.logEntries.map((entry) => entry.message)).toEqual([
+      expect.stringContaining("output.tools[2].name"),
+    ]);
+    await expect(
+      harness.behavior.callAgentTool(
+        "docs__echo",
+        { a: 1 },
+        { threadId: "t1" },
+      ),
+    ).resolves.toBe('docs__echo {"a":1} t1');
+    await expect(harness.behavior.callAgentTool("taken", {})).resolves.toBe(
+      "registered",
+    );
+
+    await harness.behavior.experimental_resolveToolSource(
+      makePluginAgentConfigurationContext({ provider: { id: "pi" } }),
+    );
+    await expect(
+      harness.behavior.callAgentTool("docs__echo", {}),
+    ).rejects.toThrow('no agent tool "docs__echo" is registered');
+  });
+
+  it("resolves contributed MCP servers as the server hands them to a machine", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "gateway" });
+    expect(harness.registrations.experimental_mcpServersProvider).toBe(null);
+    await expect(
+      harness.behavior.experimental_resolveMcpServers(configurationContext),
+    ).resolves.toEqual([]);
+
+    bb.http.route("POST", "/mcp", () => new Response(null));
+    const provider = (context: PluginAgentConfigurationContext) =>
+      context.provider.id === "pi"
+        ? null
+        : [
+            {
+              name: "bb",
+              route: context.thread.title === "unrouted" ? "/missing" : "/mcp",
+              headers: { "x-thread": context.thread.id },
+            },
+          ];
+    bb.agents.experimental_contributeMcpServers(provider);
+    expect(harness.registrations.experimental_mcpServersProvider).toBe(
+      provider,
+    );
+    expect(() =>
+      bb.agents.experimental_contributeMcpServers(() => null),
+    ).toThrow("agent MCP servers are already registered");
+
+    await expect(
+      harness.behavior.experimental_resolveMcpServers(configurationContext),
+    ).resolves.toEqual([
+      {
+        name: "bb",
+        url: { serverPath: "/api/v1/plugins/gateway/http/mcp" },
+        headers: { "x-thread": configurationContext.thread.id },
+      },
+    ]);
+    await expect(
+      harness.behavior.experimental_resolveMcpServers(
+        makePluginAgentConfigurationContext({ provider: { id: "pi" } }),
+      ),
+    ).resolves.toEqual([]);
+    expect(harness.logEntries).toEqual([]);
+
+    await expect(
+      harness.behavior.experimental_resolveMcpServers(
+        makePluginAgentConfigurationContext({ thread: { title: "unrouted" } }),
+      ),
+    ).resolves.toEqual([]);
+    expect(harness.logEntries.at(-1)).toMatchObject({
+      level: "warn",
+      message: expect.stringContaining(
+        '"/missing" is not a route plugin "gateway" registered',
+      ),
+    });
+  });
+
   it("fails closed for unknown and duplicate configure ids", async () => {
     const unknown = createFakePluginHost({ agentSkillIds: ["known-skill"] });
     unknown.bb.agents.configure(() => ({

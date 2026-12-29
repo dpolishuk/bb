@@ -34,10 +34,10 @@ import {
   providerDirectoryQueryOptions,
   liveSystemExecutionOptionsQueryOptions,
   prefetchSystemExecutionOptions,
-  resolveSystemProviderInfo,
   systemProviderStatesQueryOptions,
   systemProvidersQueryOptions,
 } from "./system-queries";
+import { resolveSystemProviderInfo } from "./system-provider-info-query";
 
 vi.mock("@/lib/sdk", () => ({
   BbHttpError: class BbHttpError extends Error {},
@@ -127,6 +127,7 @@ describe("useSystemProviderInfo", () => {
         supportsThreadRename: true,
         supportsServiceTier: true,
         supportsNativeUserQuestion: false,
+        supportsSubagentMessaging: false,
         supportsFork: true,
         supportsSessionRewind: true,
         modelCatalogScope: "workspace",
@@ -426,6 +427,7 @@ describe("useSystemExecutionOptions", () => {
         supportsThreadRename: false,
         supportsServiceTier: false,
         supportsNativeUserQuestion: false,
+        supportsSubagentMessaging: false,
         supportsFork: true,
         supportsSessionRewind: true,
         modelCatalogScope: "workspace",

@@ -140,6 +140,7 @@ vi.mock("@/components/promptbox/FollowUpPromptBox", async () => {
       pluginComposerHost,
       sessionOptionsControl,
       showScrollToBottomButton,
+      leadingBanner,
       stack,
       suppressPluginComposerCustomizations,
       textEffects,
@@ -202,6 +203,7 @@ vi.mock("@/components/promptbox/FollowUpPromptBox", async () => {
       pluginComposerHost?: PluginComposerHost | null;
       sessionOptionsControl?: ReactNode;
       showScrollToBottomButton?: boolean;
+      leadingBanner?: ReactNode;
       stack: ReactNode;
       suppressPluginComposerCustomizations?: boolean;
       textEffects?: readonly {
@@ -211,6 +213,7 @@ vi.mock("@/components/promptbox/FollowUpPromptBox", async () => {
       <div data-testid="follow-up-prompt-box">
         {environmentSummary}
         <div data-testid="prompt-stack">
+          {leadingBanner}
           {pluginComposerHost ? (
             <PluginComposerViewProvider
               view={{
@@ -464,7 +467,11 @@ vi.mock(
       sendAction,
       sendDisabled,
     }: {
-      inlineEditor?: { content: ReactNode; onDismiss: () => void };
+      inlineEditor?: {
+        content: ReactNode;
+        onCollapse: () => void;
+        onDismiss: () => void;
+      };
       queuedMessages: readonly ThreadQueuedMessage[];
       onEdit: (request: {
         queuedMessageId: string;
@@ -505,6 +512,9 @@ vi.mock(
             {inlineEditor.content}
             <button type="button" onClick={inlineEditor.onDismiss}>
               Cancel queued edit
+            </button>
+            <button type="button" onClick={inlineEditor.onCollapse}>
+              Collapse queued messages
             </button>
           </div>
         ) : null}
@@ -761,11 +771,14 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
   ) => interactions ?? [],
 }));
 
-vi.mock("@/hooks/queries/thread-panel-queries", () => ({
+vi.mock("@/hooks/queries/thread-detail-queries", () => ({
   useThreadPromptHistory: (threadId: string, options: unknown) => {
     promptAreaMocks.useThreadPromptHistory(threadId, options);
     return { data: [] };
   },
+}));
+
+vi.mock("@/hooks/queries/thread-panel-queries", () => ({
   useThreadQueuedMessages: (threadId: string, options: unknown) => {
     promptAreaMocks.useThreadQueuedMessages(threadId, options);
     return { data: promptAreaMocks.queuedMessages };

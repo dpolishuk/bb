@@ -65,6 +65,7 @@ await plugin(bb);
 const body = JSON.stringify({ event: "test" });
 await harness.behavior.callRpc("list", { q: "x" }); // JSON round-trip like the wire
 await harness.behavior.fetchHttp("POST", "/events", {
+  experimental_caller: { kind: "machine", hostId: "host-test" },
   body,
   headers: { "content-type": "application/json" },
 });
@@ -179,6 +180,24 @@ and `await lifeline.close()` at the end. A shell descendant that must start
 instantly, for example one racing a short timeout, can instead redirect into
 `experimental_createDescendantPipe()`'s `path` (POSIX only). Await `opened`,
 then `closed`.
+
+Host entry written with `@get-bb/plugin/host` — `startHost` from
+`@get-bb/plugin/testing/host` gives you typed clients of the services it
+provides:
+
+```ts
+import { startHost } from "@get-bb/plugin/testing/host";
+import { Machine } from "./contract.js";
+import entry from "./host.js";
+
+const worker = startHost(entry, { paths: { dataDir, tempDir } });
+const result = await worker.service(Machine).setEnabled({ enabled: true });
+worker.emitted(Machine, "exited"); // payloads so far
+worker.retained; // leases that keep the worker running
+await worker.stop();
+```
+
+It checks values and limits as described for the harness below.
 
 Host entry (`host.ts`) — `@get-bb/plugin-sdk/testing/host`:
 

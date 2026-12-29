@@ -27,6 +27,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemProviders: () => ({ data: mocks.providers, isPending: false }),
+}));
+
+vi.mock("@/hooks/queries/system-settings-queries", () => ({
   useSystemProviderCatalog: () => ({ data: mocks.catalog, isPending: false }),
 }));
 
@@ -55,6 +58,7 @@ function provider(id: string, displayName: string): ProviderInfo {
       supportsThreadRename: false,
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,
+      supportsSubagentMessaging: false,
       supportsFork: false,
       supportsSessionRewind: false,
       modelCatalogScope: "workspace",
@@ -168,16 +172,14 @@ describe("ProvidersSettingsSection", () => {
         info: null,
       },
     ];
-    render(
+    const { container } = render(
       <ProvidersSettingsSection
         disabled={false}
         generalSettings={defaultAppSettings}
         onGeneralSettingsChange={vi.fn()}
       />,
     );
-    const section = screen
-      .getByRole("heading", { name: "Providers" })
-      .closest("section")!;
+    const section = container.querySelector("section")!;
     expect(
       within(section)
         .getAllByText(/^(Codex|Claude Code)$/)

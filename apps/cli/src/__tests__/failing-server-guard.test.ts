@@ -114,6 +114,12 @@ const ARGUMENTS_BY_COMMAND: Record<string, readonly string[]> = {
     IDS.host,
   ],
   "project update": [IDS.project, "--name", "x"],
+  "people invite": ["--role", "viewer"],
+  "people give": ["person", "viewer"],
+  "people private": ["on", "--thread", IDS.thread],
+  "people say": ["hello", "--thread", IDS.thread],
+  "people share-machine": [IDS.host, "on"],
+  "people share-plugin": [IDS.plugin, "everyone"],
   "settings experiment": ["serverRoutes", "on"],
   "settings keyboard set": ["thread.jump.1", "mod+1"],
   "settings ui get": ["sidebar.chronologicalSort"],
@@ -140,6 +146,10 @@ const COMMANDS_THAT_NEED_NO_SERVER = new Map([
   ["machine join-code", "retired; it only says which command replaced it"],
   ["plugin build", "compiles a local plugin directory"],
   ["plugin dev", "watches a local plugin directory before it calls the server"],
+  [
+    "plugin doctor",
+    "checks a local plugin directory without contacting the server",
+  ],
   ["plugin migrate", "rewrites a local plugin directory"],
   [
     "plugin publish",

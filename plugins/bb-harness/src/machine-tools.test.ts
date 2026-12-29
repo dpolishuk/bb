@@ -8,6 +8,9 @@ import {
   COMMAND_MEMO,
   createMachineTools,
   createStopLedger,
+  leftTimeoutRefusal,
+  MAX_TIMEOUT_REFUSAL,
+  tooLongToReadText,
   type MachineHostClient,
   type MachineToolsArgs,
 } from "./machine-tools.js";
@@ -19,20 +22,27 @@ interface Call {
   hostId: string;
 }
 
+function fakeClient(
+  calls: Call[],
+  answer: (call: Call) => unknown,
+): MachineHostClient {
+  return new Proxy(
+    {},
+    {
+      get:
+        (_target, method: string) => async (hostId: string, input: unknown) => {
+          const call = { method, input, hostId };
+          calls.push(call);
+          return answer(call);
+        },
+    },
+  ) as MachineHostClient;
+}
+
 function tools(answer: (call: Call) => unknown) {
   const calls: Call[] = [];
   const logs: string[] = [];
-  const client = {
-    call: async (
-      method: string,
-      input: unknown,
-      options: { hostId: string },
-    ) => {
-      const call = { method, input, hostId: options.hostId };
-      calls.push(call);
-      return answer(call);
-    },
-  } as unknown as MachineHostClient;
+  const client = fakeClient(calls, answer);
   const made = createMachineTools({
     client,
     machines: createMachines(async () => []),
@@ -118,29 +128,23 @@ describe("stopping what a leftover tool call started on a machine", () => {
 interface Ran {
   isError?: boolean;
   output?: { text: string }[];
-  structuredOutput?: { exitCode: number | null; output: string };
+  structuredOutput?: Record<string, unknown>;
   details?: Record<string, unknown>;
 }
 
-function bash(
+function toolNamed(
+  name: string,
   answer: (call: Call) => unknown,
-  more: Pick<MachineToolsArgs, "threadOf" | "projectOf"> = {},
+  more: Pick<
+    MachineToolsArgs,
+    "threadOf" | "projectOf" | "scriptDeadline"
+  > = {},
 ) {
   const calls: Call[] = [];
   const logs: string[] = [];
   const memos = new Map<string, unknown>();
   const made = createMachineTools({
-    client: {
-      call: async (
-        method: string,
-        input: unknown,
-        options: { hostId: string },
-      ) => {
-        const call = { method, input, hostId: options.hostId };
-        calls.push(call);
-        return answer(call);
-      },
-    } as unknown as MachineHostClient,
+    client: fakeClient(calls, answer),
     machines: createMachines(async () => [
       {
         id: "host_1",
@@ -155,11 +159,13 @@ function bash(
     },
     ...more,
   });
-  const tool = made.tools.find((entry) => entry.tool.name === "bash")?.tool;
+  const tool = made.tools.find((entry) => entry.tool.name === name)?.tool;
   const api = {
     conversationId: "conversation_1",
     callId: "call_1",
     now: () => Date.now(),
+    models: { getModel: () => undefined },
+    agent: async () => ({ model: { provider: "echo", model: "echo" } }),
     output: () => undefined,
     memo: async (name: string, candidate: unknown, context?: unknown) => {
       if (context !== undefined && !memos.has(name)) {
@@ -180,6 +186,11 @@ function bash(
       .map((call) => call.input);
   return { run, calls, logs, started };
 }
+
+const bash = (
+  answer: (call: Call) => unknown,
+  more?: Parameters<typeof toolNamed>[2],
+) => toolNamed("bash", answer, more);
 
 function ended(how: Partial<CommandSnapshot>): () => CommandSnapshot {
   return () => ({
@@ -202,6 +213,52 @@ function shown(ran: Ran): string {
   return (ran.output ?? []).map((part) => part.text).join("");
 }
 
+describe("what a script gets back from reading a text file", () => {
+  const part = (content: string, truncated: boolean, bytes: number) => () => ({
+    status: "read",
+    path: "/notes.md",
+    content,
+    truncated,
+    bytes,
+  });
+
+  it("refuses a file too long for one read instead of giving its beginning as if it were the whole", async () => {
+    const { run } = toolNamed("read", part("the beginning", true, 300_000));
+    const ran = await run({ path: "/notes.md" });
+    expect(ran.isError).toBe(true);
+    expect(ran.structuredOutput).toBeUndefined();
+    expect(shown(ran)).toBe(tooLongToReadText("/notes.md", 300_000));
+    expect(shown(ran)).not.toContain("the beginning");
+  });
+
+  it("gives a part when asked for one, with where the next begins until there is none", async () => {
+    const first = toolNamed("read", part("abcde", true, 8));
+    expect(
+      (await first.run({ path: "/notes.md", offset: 0 })).structuredOutput,
+    ).toEqual({
+      path: "/notes.md",
+      content: "abcde",
+      truncated: true,
+      next_offset: 5,
+    });
+    const last = toolNamed("read", part("fgh", false, 8));
+    const ran = await last.run({ path: "/notes.md", offset: 5 });
+    expect(ran.structuredOutput).toMatchObject({
+      content: "fgh",
+      truncated: false,
+      next_offset: null,
+    });
+    expect(shown(ran)).toBe("fgh");
+    expect(last.calls[0]?.input).toMatchObject({ offset: 5 });
+  });
+
+  it("refuses an offset that is not a place in a file, and asks nothing of the machine", async () => {
+    const { run, calls } = toolNamed("read", part("", false, 0));
+    expect((await run({ path: "/notes.md", offset: -1 })).isError).toBe(true);
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("what a script gets back from a command", () => {
   it("refuses a time limit over the most a command may run, naming it, and starts nothing", async () => {
     const { run, calls } = bash(() => {
@@ -209,15 +266,59 @@ describe("what a script gets back from a command", () => {
     });
     const ran = await run({ command: "sleep 700", timeout_seconds: 900 });
     expect(ran.isError).toBe(true);
-    expect(shown(ran)).toMatch(
-      /^timeout_seconds is at most 600, so the command was not run\. Start a longer command in the background /u,
-    );
+    expect(shown(ran)).toBe(MAX_TIMEOUT_REFUSAL);
     expect(ran.structuredOutput).toBeUndefined();
     expect(calls).toEqual([]);
     expect(
       (await run({ command: "true", timeout_seconds: 600.5 })).isError,
     ).toBe(true);
     expect(calls).toEqual([]);
+  });
+
+  it("lets a command of a script that can go to the background run as long as the script has left, and refuses more, naming what is left", async () => {
+    const hour = 3_600_000;
+    const { run, started, calls } = bash(ended({}), {
+      scriptDeadline: () => Date.now() + 2 * hour,
+    });
+    const long = await run({ command: "make all", timeout_seconds: 5400 });
+    expect(long.isError).toBe(false);
+    expect(started()).toEqual([
+      expect.objectContaining({ command: "make all", timeoutMs: 5_400_000 }),
+    ]);
+    const asked = calls.length;
+
+    const more = bash(
+      () => {
+        throw new Error("nothing may be asked of the machine");
+      },
+      { scriptDeadline: () => Date.now() + 2 * hour },
+    );
+    const refused = await more.run({ command: "make", timeout_seconds: 9000 });
+    expect(refused.isError).toBe(true);
+    expect(shown(refused)).toMatch(
+      /^timeout_seconds is at most (7199|7200) here, so the command was not run: that is the time this script has left\. A script has 1 hour unless `timeout_ms` in the options of its first line asks for more, at most 4 hours\.$/u,
+    );
+    expect(more.calls).toEqual([]);
+    expect(calls).toHaveLength(asked);
+  });
+
+  it("gives a command of a script with little time left the 600 seconds any command may ask for, and no more than 4 hours however long the script has", async () => {
+    const short = bash(ended({}), { scriptDeadline: () => Date.now() + 5_000 });
+    expect(
+      (await short.run({ command: "true", timeout_seconds: 600 })).isError,
+    ).toBe(false);
+    const refused = await short.run({ command: "true", timeout_seconds: 601 });
+    expect(shown(refused)).toBe(leftTimeoutRefusal(600));
+
+    const endless = bash(ended({}), {
+      scriptDeadline: () => Date.now() + 100 * 3_600_000,
+    });
+    expect(
+      shown(await endless.run({ command: "true", timeout_seconds: 14_401 })),
+    ).toBe(leftTimeoutRefusal(14_400));
+    expect(
+      (await endless.run({ command: "true", timeout_seconds: 14_400 })).isError,
+    ).toBe(false);
   });
 
   it("asks for exactly the most a command may run when given it", async () => {
@@ -382,11 +483,17 @@ describe.skipIf(process.platform === "win32")(
 
     it("a pkill -f whose pattern is in the command leaves the rest of the command to run", async () => {
       const ran = await onMachine().run({
-        command: `sleep ${NAP} > /dev/null 2>&1 & sleep 0.2; pkill -f 'sleep ${NAP}'; echo "stopped $?"`,
+        command: `sleep ${NAP} &
+          until pgrep -P "$$" -f 'sleep ${NAP}' > /dev/null; do
+            sleep 0.02
+          done
+          pkill -f 'sleep ${NAP}'
+          echo "stopped $?"`,
+        timeout_seconds: 10,
       });
       expect(ran.structuredOutput).toEqual({
         exitCode: 0,
-        output: "stopped 0\n",
+        output: expect.stringMatching(/^stopped 0$/m),
         timedOut: false,
       });
     });

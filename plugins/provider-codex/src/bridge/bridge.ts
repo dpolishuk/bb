@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { experimental_selectedSkillMentions as selectedSkillMentions } from "@get-bb/plugin-sdk/provider-bridge";
+import { selectedSkillMentions } from "@get-bb/plugin/provider-bridge";
+import type { BridgeMcpServer } from "@get-bb/plugin/provider-bridge";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -40,19 +41,19 @@ import {
   createBridgeLineHandler,
   decodeBridgeJsonRpcResponse,
   runBridgeRequest,
-  experimental_buildProviderCliEnv as buildProviderCliEnv,
+  buildProviderCliEnv,
   type BridgeJsonRpcResponse,
   type DecodedInteractiveRequest,
   type PreparedProviderCommandDispatch,
   type ProviderRuntimeEvent,
-  experimental_defineProviderBridge,
-  experimental_unansweredInteractionErrorMessage,
-  experimental_unansweredInteractionWarning,
-  experimental_compareVersions as compareVersions,
+  defineProviderBridge,
+  unansweredInteractionErrorMessage,
+  unansweredInteractionWarning,
+  compareVersions,
   type UnansweredInteractionCause,
-  experimental_versionFrom as versionFrom,
+  versionFrom,
   type ProviderRecoveryHint,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import { resumeWithProviderMigration } from "./provider-migration.js";
 import {
@@ -87,6 +88,7 @@ import {
   codexRateLimitReadResponseSchema,
 } from "../schemas.js";
 import {
+  buildCodexMcpServersConfig,
   resolveCodexInstructionOverrides,
   toCodexDynamicTools,
   toCodexPermissionSettings,
@@ -424,6 +426,14 @@ function isCodexSpawnFailure(error: unknown): boolean {
   return error instanceof CodexAppServerExitedError && error.spawnFailed;
 }
 
+function isCodexTimeoutFailure(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+  );
+}
+
 function describeCodexLaunchError(error: unknown): string {
   if (isCodexSpawnFailure(error)) {
     return MISSING_CODEX_CLI_GUIDANCE;
@@ -435,6 +445,7 @@ interface CodexSessionConstruction {
   cwd: string;
   instructionMode: "append" | "replace";
   dynamicTools: DynamicTool[] | undefined;
+  mcpServers: BridgeMcpServer[] | undefined;
 }
 
 interface ResponseOpenedTurn {
@@ -905,7 +916,7 @@ function handleChildRequest(
       session.stopsRequested === stopsAtRequest
     ) {
       sendThreadDeltas(session, [
-        experimental_unansweredInteractionWarning({
+        unansweredInteractionWarning({
           cause,
           answer:
             response === null
@@ -915,10 +926,7 @@ function handleChildRequest(
       ]);
     }
     if (response === null) {
-      responder.error(
-        errorCode,
-        experimental_unansweredInteractionErrorMessage(cause),
-      );
+      responder.error(errorCode, unansweredInteractionErrorMessage(cause));
       return;
     }
     responder.result(response);
@@ -1097,6 +1105,10 @@ function handleChildExit(
       : {}),
     message,
   });
+  settleChildWork(session);
+}
+
+function settleChildWork(session: CodexBridgeSession): void {
   if (session.codexThreadId !== null) {
     sendThreadDeltas(
       session,
@@ -1342,6 +1354,7 @@ interface ConstructThreadSessionArgs {
   options: BridgeExecutionOptions;
   instructionMode: "append" | "replace";
   dynamicTools?: DynamicTool[];
+  mcpServers?: BridgeMcpServer[];
   request: CodexSessionConstructionRequest;
 }
 
@@ -1384,6 +1397,7 @@ async function constructThreadSession(
       cwd: args.cwd,
       instructionMode: args.instructionMode,
       dynamicTools: args.dynamicTools,
+      mcpServers: args.mcpServers,
     },
     constructionSignature: constructionSignature(
       args.cwd,
@@ -1420,6 +1434,7 @@ async function constructThreadSession(
   };
   sessionsByBbThreadId.set(args.threadId, session);
   if (existing) {
+    settleChildWork(existing);
     const previousChildExit = releaseSession(existing);
     session.previousChildExit = previousChildExit;
     await previousChildExit;
@@ -1489,7 +1504,13 @@ async function constructThreadSession(
       ...instructionOverrides,
       model: decoded.sessionOptions.model ?? undefined,
       serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
-      config: preparedGitRoots.config ?? undefined,
+      config:
+        args.mcpServers !== undefined && args.mcpServers.length > 0
+          ? {
+              ...preparedGitRoots.config,
+              ...buildCodexMcpServersConfig(args.mcpServers),
+            }
+          : (preparedGitRoots.config ?? undefined),
       ...(dynamicTools && dynamicTools.length > 0 ? { dynamicTools } : {}),
     };
 
@@ -1713,6 +1734,9 @@ async function rebuildThreadSession(
       ...(session.construction.dynamicTools !== undefined
         ? { dynamicTools: session.construction.dynamicTools }
         : {}),
+      ...(session.construction.mcpServers !== undefined
+        ? { mcpServers: session.construction.mcpServers }
+        : {}),
       request:
         restore === "fork"
           ? { kind: "fork", sourceProviderThreadId: codexThreadId }
@@ -1794,6 +1818,7 @@ function handleInitialize(id: string | number): void {
       steerMode: "inject",
       skills: { configure: true, reconfigure: true },
       commands: { list: false },
+      mcpServers: { http: true },
     },
   };
   sendResult(id, result);
@@ -1819,7 +1844,9 @@ async function handleModelList(
       id,
       isCodexSpawnFailure(error)
         ? BRIDGE_JSON_RPC_ERRORS.MISSING_EXECUTABLE
-        : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+        : isCodexTimeoutFailure(error)
+          ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+          : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
       describeCodexLaunchError(error),
     );
   }
@@ -1836,7 +1863,9 @@ function sendConstructionError(
     id,
     resumable && recovery !== null
       ? BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE
-      : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+      : isCodexTimeoutFailure(error)
+        ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+        : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
     message,
     recovery === null ? undefined : { recovery },
   );
@@ -1855,6 +1884,9 @@ async function handleThreadConstruction(
       instructionMode: params.instructionMode,
       ...(params.dynamicTools !== undefined
         ? { dynamicTools: params.dynamicTools }
+        : {}),
+      ...(params.mcpServers !== undefined
+        ? { mcpServers: params.mcpServers }
         : {}),
       request,
     });
@@ -2499,12 +2531,7 @@ async function handleThreadStop(
       },
     ]);
   }
-  sendThreadDeltas(
-    session,
-    session.translator.clearExitedChildThreadState({
-      providerThreadId: session.codexThreadId,
-    }),
-  );
+  settleChildWork(session);
   await releaseSession(session);
   sendResult(id, { ok: true });
 }
@@ -2821,7 +2848,13 @@ function rejectWithCodexError(id: string | number, error: unknown): void {
     sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message, { recovery });
     return;
   }
-  sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message);
+  sendError(
+    id,
+    isCodexTimeoutFailure(error)
+      ? BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+      : BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+    message,
+  );
 }
 
 async function sendMaintenanceRequestWithRetries(
@@ -3076,7 +3109,7 @@ function killAllChildren(): void {
 /** @internal Test cleanup for bridge tests that create a persistent child. */
 export const experimental_killAllChildrenForTests = killAllChildren;
 
-export const experimental_providerBridge = experimental_defineProviderBridge({
+export const providerBridge = defineProviderBridge({
   handleLine,
   onClose: () => {
     killAllChildren();

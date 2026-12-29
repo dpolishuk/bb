@@ -1,6 +1,10 @@
-import type { ToolCallResponse } from "@bb/domain";
-import type { HostDaemonContributedEnvEntry } from "@bb/host-daemon-contract";
+import type { ToolCallResponse, DynamicToolNamespace } from "@bb/domain";
+import type {
+  HostDaemonContributedEnvEntry,
+  HostDaemonMcpServer,
+} from "@bb/host-daemon-contract";
 import type { ExperimentalPluginProviderEnvContext } from "@get-bb/plugin-sdk";
+import type { ActingFor } from "../access/principal.js";
 import type {
   PluginAgentConfigurationContext,
   PluginAgentToolContext,
@@ -26,6 +30,7 @@ type PluginAgentContributions = Pick<
     Pick<
       PluginService,
       | "resolveAgentConfiguration"
+      | "resolveAgentMcpServers"
       | "resolveProviderEnv"
       | "resolveProviderEnvHealth"
     >
@@ -39,8 +44,10 @@ export function setPluginAgentContributions(
   contributions = next;
 }
 
-export function getPluginSkillRootContributions(): PluginSkillRootContribution[] {
-  return contributions?.listSkillRootContributions() ?? [];
+export function getPluginSkillRootContributions(
+  scope: "all" | "agent-configuration" = "all",
+): PluginSkillRootContribution[] {
+  return contributions?.listSkillRootContributions(scope) ?? [];
 }
 
 export function listPluginAgentTools(): PluginAgentToolContribution[] {
@@ -55,11 +62,20 @@ export async function resolvePluginAgentConfiguration(args: {
   if (!active?.resolveAgentConfiguration) {
     return {
       tools: active?.listAgentTools() ?? [],
+      toolNamespaces: [] as DynamicToolNamespace[],
       selectedSkillIdsByPlugin: new Map<string, ReadonlySet<string>>(),
       dynamicInstructions: [] as Array<{ pluginId: string; text: string }>,
     };
   }
   return active.resolveAgentConfiguration(args);
+}
+
+export async function resolvePluginMcpServers(args: {
+  context: Omit<PluginAgentConfigurationContext, "pluginMetadata">;
+}): Promise<HostDaemonMcpServer[]> {
+  const active = contributions;
+  if (!active?.resolveAgentMcpServers) return [];
+  return active.resolveAgentMcpServers(args);
 }
 
 export function listPluginInstructionContributions(): Array<{
@@ -110,13 +126,15 @@ export async function resolvePluginProviderEnvHealth(args: {
 
 export function findPluginAgentTool(
   name: string,
+  threadId?: string,
 ): { pluginId: string; record: PluginAgentToolRecord } | undefined {
-  return contributions?.findAgentTool(name);
+  return contributions?.findAgentTool(name, threadId);
 }
 
 export async function resolvePluginMention(args: {
   pluginId: string;
   itemId: string;
+  sender: ActingFor | null;
 }): Promise<PluginMentionResolveResult> {
   const active = contributions;
   if (!active) {

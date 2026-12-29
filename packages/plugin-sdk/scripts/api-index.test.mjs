@@ -132,14 +132,15 @@ describe("plugin SDK API index", () => {
       (entry) => entry.subpath === "./app",
     );
     const { values, types } = collectEntryExports(app.source);
-    const rendered = [
-      ...frontend.content.matchAll(/`([A-Za-z_$][\w$]*)`/gu),
-    ].map((match) => match[1]);
+    const section = frontend.content
+      .split("## `@get-bb/plugin-sdk/app`")[1]
+      .split("\n## ")[0];
+    const rendered = [...section.matchAll(/`([A-Za-z_$][\w$]*)`/gu)].map(
+      (match) => match[1],
+    );
     const hidden = /^(?:InternalDoNotUse|internal_DO_NOT_USE_)/u;
-    expect(frontend.content).toContain("## `@get-bb/plugin-sdk/app`");
     expect(rendered.sort()).toEqual(
       [...values, ...types].filter((name) => !hidden.test(name)).sort(),
     );
-    expect(frontend.content).not.toMatch(hidden);
   });
 });

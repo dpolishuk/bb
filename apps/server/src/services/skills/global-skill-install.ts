@@ -35,12 +35,14 @@ type InstallGlobalCliSkillsResult = SystemInstallCliSkillsResponse;
 
 type GlobalSkillInstallDeps = Pick<
   AppDeps,
+  | "agentSkills"
   | "config"
   | "db"
   | "hub"
   | "lifecycleDedupers"
   | "logger"
   | "machineAuth"
+  | "threadTokens"
   | "providerRegistry"
   | "aiServices"
   | "pluginHostArtifacts"

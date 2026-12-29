@@ -1,3 +1,4 @@
+import { withPlainNames } from "@get-bb/plugin-sdk/internal/plain-names";
 import { useCallback, useMemo } from "react";
 import { useStore } from "jotai";
 import {
@@ -36,8 +37,9 @@ import {
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
 import { useRetiredSidebarEnvironmentPullRequest } from "./retired-sidebar-pull-request";
 import { useHosts } from "@/hooks/queries/host-queries";
-import { useArchivedThreads } from "@/hooks/queries/thread-queries";
+import { useArchivedThreads, useThreads } from "@/hooks/queries/thread-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
+import { useCompactSidebarPages } from "@/hooks/queries/compact-sidebar-pages";
 import {
   usePinThread,
   useUnpinThread,
@@ -58,7 +60,7 @@ import { openThreadForPlugin } from "./plugin-navigation-hooks";
 import { openNewThread } from "./split-layout/openNewThread";
 import { getProjectComposeRoutePath } from "./route-paths";
 import { useThreadRequests } from "@/lib/thread-requests";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 export { lookupCachedThread, resolveThread } from "./cached-thread.js";
 const EMPTY_THREADS: readonly PluginSidebarThread[] = [];
 const EMPTY_PROJECTS: readonly PluginSidebarProject[] = [];
@@ -141,7 +143,9 @@ export function useSidebarThreads(
 ): PluginSidebarThreadsState {
   const lifecycles = options?.experimental_lifecycles;
   const active = !lifecycles?.length || lifecycles.includes("active");
-  const includeArchived = lifecycles?.includes("archived") ?? false;
+  const includeArchived =
+    (options?.experimental_enabled ?? true) &&
+    (lifecycles?.includes("archived") ?? false);
   const archived = useArchivedThreads({}, { enabled: includeArchived });
   const fetchArchivedPage = archived.fetchNextPage;
   const fetchNextPage = useCallback(async () => {
@@ -175,24 +179,66 @@ export function useSidebarThreads(
       fetchNextPage,
     ],
   );
-  const query = useSidebarNavigation();
-  const data = query.data;
+  const filter = options?.experimental_projectFilter;
+  const scoped = filter !== undefined;
+  const { data: projectThreads, isError: projectError } = useThreads(
+    { ...filter, archived: false },
+    { enabled: scoped && options?.experimental_enabled !== false },
+  );
+  const paginate = !scoped && options?.experimental_paginateActive === true;
+  const limit = paginate ? options?.limit : undefined;
+  const query = useSidebarNavigation({
+    view: paginate ? "compact" : !scoped ? "full" : undefined,
+    limit,
+    enabled: !scoped && options?.experimental_enabled !== false,
+  });
+  const bootstrap =
+    options?.experimental_enabled === false ? undefined : query.data;
+  const { data, ...page } = useCompactSidebarPages(
+    paginate ? bootstrap : undefined,
+    limit,
+  );
+  const navigation = paginate ? data : bootstrap;
+  const {
+    fetchNextPage: fetchNextActivePage,
+    hasNextPage: hasNextActivePage,
+    isFetchingNextPage: isFetchingNextActivePage,
+    isFetchNextPageError: isFetchNextActivePageError,
+  } = page;
   const { data: hosts } = useHosts();
   const hostsById = hostInfoFor(hosts);
   const titleResources = useThreadTitleMentionResources();
 
   return useMemo<PluginSidebarThreadsState>(() => {
-    if (data === undefined) {
-      return {
+    if (scoped) {
+      return withPlainNames({
+        experimental_archived: null,
+        status:
+          projectThreads !== undefined
+            ? "ready"
+            : projectError
+              ? "error"
+              : "loading",
+        threads:
+          projectThreads?.map((thread) =>
+            toPluginSidebarThreadCached(thread, hostsById, titleResources),
+          ) ?? EMPTY_THREADS,
+        experimental_hosts: hosts ?? [],
+        projects: EMPTY_PROJECTS,
+        sections: EMPTY_SECTIONS,
+      });
+    }
+    if (navigation === undefined) {
+      return withPlainNames({
         experimental_archived: archiveState,
         status: query.isError ? "error" : "loading",
         threads: EMPTY_THREADS,
         experimental_hosts: hosts ?? [],
         projects: EMPTY_PROJECTS,
         sections: EMPTY_SECTIONS,
-      };
+      });
     }
-    const allProjects = [...data.projects, data.personalProject];
+    const allProjects = [...navigation.projects, navigation.personalProject];
     const selected = new Map<string, ThreadListEntry>();
     if (includeArchived) {
       for (const thread of archived.data?.pages.flat() ?? []) {
@@ -206,7 +252,7 @@ export function useSidebarThreads(
         }
       }
     }
-    return {
+    return withPlainNames({
       experimental_archived: archiveState,
       status: !active && archiveState !== null ? archiveState.status : "ready",
       threads: [...selected.values()].map((thread) =>
@@ -220,10 +266,28 @@ export function useSidebarThreads(
         href: getProjectComposeRoutePath(project.id),
         settingsHref: getSettingsTargetPath({ projectId: project.id }),
       })),
-      sections: data.sections,
-    };
+      sections: navigation.sections,
+      ...(paginate && navigation.page !== undefined
+        ? {
+            experimental_page: {
+              fetchNextPage: fetchNextActivePage,
+              hasNextPage: hasNextActivePage,
+              isFetchingNextPage: isFetchingNextActivePage,
+              isFetchNextPageError: isFetchNextActivePageError,
+            },
+          }
+        : {}),
+    });
   }, [
-    data,
+    navigation,
+    paginate,
+    scoped,
+    projectThreads,
+    projectError,
+    fetchNextActivePage,
+    hasNextActivePage,
+    isFetchingNextActivePage,
+    isFetchNextActivePageError,
     hostsById,
     hosts,
     query.isError,
@@ -353,9 +417,14 @@ export function useSidebarThreadDraft(
   return entry !== null && hasDraft ? HAS_DRAFT : NO_DRAFT;
 }
 
-export function useSidebarThreadDraftIds(): ReadonlySet<string> {
-  const entries = useSidebarThreadEntries();
-  const refs = useMemo(() => [...entries.values()], [entries]);
+export function useSidebarThreadDraftIds(
+  threads?: readonly Pick<ThreadListEntry, "id" | "projectId">[],
+): ReadonlySet<string> {
+  const entries = useSidebarThreadEntries(threads === undefined);
+  const refs = useMemo(
+    () => threads ?? [...entries.values()],
+    [threads, entries],
+  );
   const ids = usePromptDraftInputThreadIds(refs);
   return ids.size === 0 ? EMPTY_DRAFT_IDS : ids;
 }

@@ -28,12 +28,18 @@ export function formatQueuedMessageCountdown(
   return `in ${Math.floor(remainingMs / DAY_MS)}d`;
 }
 
+function isBetweenTurns(threadStatus: ThreadStatus): boolean {
+  return threadStatus === "idle" || threadStatus === "error";
+}
+
 export function isQueuedMessageSendNowAllowed({
   waitingOn,
   failureReason,
+  threadStatus,
 }: {
   waitingOn: QueuedMessageWaitingOn | null;
   failureReason: string | null;
+  threadStatus: ThreadStatus;
 }): boolean {
   if (failureReason !== null) return true;
   if (waitingOn === null) return true;
@@ -41,9 +47,10 @@ export function isQueuedMessageSendNowAllowed({
     case "provisioning":
     case "host-offline":
     case "interaction":
-    case "turn-starting":
     case "app-update":
       return false;
+    case "turn-starting":
+      return isBetweenTurns(threadStatus);
     case "stopping":
       return false;
     case "time":
@@ -149,8 +156,8 @@ export function describeQueuedMessageWait(
     case "thread-busy":
       return null;
     case "turn-starting":
-      return args.threadStatus === "error"
-        ? "Turn didn't start · sends on the next turn"
+      return isBetweenTurns(args.threadStatus)
+        ? "Sends on the next turn"
         : "Waiting for turn to start";
     case "stopping":
       return "Sending when the thread stops";
@@ -159,7 +166,7 @@ export function describeQueuedMessageWait(
         ? "Scheduled"
         : `Scheduled for ${formatScheduledTime({ now: args.now, timestamp: args.sendAt })}`;
     case "provisioning":
-      return "Waiting for workspace";
+      return "Waiting for environment";
     case "host-offline":
       return `Waiting for ${args.waitingOn.hostName} to be ready`;
     case "interaction":

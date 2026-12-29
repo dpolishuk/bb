@@ -439,6 +439,7 @@ describe("createAgentRuntime interactive requests", () => {
     });
     await expect(
       runtime.steerTurn({
+        interrupt: true,
         additionalDirectories: [],
         additionalWorkspaceWriteRoots: [],
         threadId: "t1",
@@ -459,6 +460,93 @@ describe("createAgentRuntime interactive requests", () => {
     expect(requests).toHaveLength(1);
     await runtime.shutdown();
   });
+
+  it.each(["tell", "cancel", "unsupported tell"])(
+    "keeps the parent turn asking for approval after a subagent %s",
+    async (action) => {
+      const requests: PendingInteractionCreate[] = [];
+      const events: ThreadEvent[] = [];
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          onEvent: (event) => events.push(event),
+          onInteractiveRequest: async (request) => {
+            requests.push(request);
+            return { decision: "allow_once", grantedPermissions: null };
+          },
+        },
+        launch: {
+          scripted: {
+            unsupportedMethods:
+              action === "unsupported tell" ? ["subagent/tell"] : [],
+          },
+        },
+      });
+      const threadId = "t1";
+      const providerId = "fake";
+      const turn = { threadId, providerId, events, runtime };
+      const options = {
+        ...askEscalationOptions,
+        permissionEscalation: "deny",
+      } as const;
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId,
+          projectId: "p1",
+          providerId,
+          options: askEscalationOptions,
+        });
+        await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222225a",
+          threadId,
+          input: [promptTextInput({ text: "approve_after_steer:command" })],
+          options: askEscalationOptions,
+        });
+        const { turnId } = await waitForThreadTurnStarted(turn);
+        const child = {
+          threadId,
+          childRef: "child-1",
+          clientRequestId: "creq_222222225b",
+          options,
+        };
+        if (action === "cancel") {
+          await runtime.cancelSubagent(child);
+        } else {
+          const response = runtime.tellSubagent({
+            ...child,
+            text: "Follow up",
+          });
+          if (action === "unsupported tell") {
+            await expect(response).rejects.toThrow(
+              "Method not found: subagent/tell",
+            );
+          } else {
+            await response;
+          }
+        }
+
+        await runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          threadId,
+          expectedTurnId: turnId,
+          clientRequestId: "creq_222222225c",
+          input: [promptTextInput({ text: "Continue" })],
+          options,
+        });
+        await waitForThreadTurnCompleted(turn);
+        expect(requests).toMatchObject([
+          { threadId, turnId, payload: { kind: "approval" } },
+        ]);
+      } finally {
+        await runtime.shutdown();
+      }
+    },
+  );
 
   it("reaches the user through a provider-enforcing bridge end to end", async () => {
     const requests: PendingInteractionCreate[] = [];

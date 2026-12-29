@@ -1,6 +1,7 @@
 import { operationComplete } from "../../services/lib/operation-response.js";
 import { countUnarchivedThreadDescendants } from "../../services/threads/thread-archive.js";
 import { listThreadCascades } from "../../services/threads/thread-cascade.js";
+import { readSidebarThreadPage } from "../../services/threads/sidebar-thread-page.js";
 import { cancelAbandonedProviderCreations } from "../../services/threads/thread-environment-providers.js";
 import {
   THREAD_SEARCH_LIMIT_PER_GROUP_DEFAULT,
@@ -14,6 +15,8 @@ import {
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   markThreadDeleted,
+  pinMemberThread,
+  setMemberThreadState,
   listThreadDeletionTree,
   listPluginThreadMetadata,
   listThreadAncestors,
@@ -48,6 +51,8 @@ import {
 import type { Hono } from "hono";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import { memberOf, viewDeps } from "../../services/access/access-check.js";
+import { toOwnThreadResponse } from "../../services/threads/own-thread-response.js";
 import {
   parseInteger,
   parsePaginationQuery,
@@ -62,6 +67,11 @@ import { syncThreadTitleToProvider } from "../../services/threads/thread-command
 import { requestThreadStorageDeletion } from "../../services/threads/thread-lifecycle.js";
 import { createThreadFromRequest } from "../../services/threads/thread-create.js";
 import { createThreadForkFromRequest } from "../../services/threads/thread-fork.js";
+import {
+  attributeToVerifiedCaller,
+  getRequestSource,
+  getRequestUser,
+} from "../../request-context.js";
 import { requireChildThreadsConfirmation } from "../../services/threads/child-thread-confirmation.js";
 import {
   toThreadListEntryResponses,
@@ -236,7 +246,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.projectId) {
       requirePublicProject(deps.db, query.projectId);
     }
-    const result = countThreads(deps.db, {
+    const result = countThreads(viewDeps(context, deps).db, {
       ...(query.status !== undefined ? { status: query.status } : {}),
       ...(query.hostId !== undefined ? { hostId: query.hostId } : {}),
       ...(query.providerId !== undefined
@@ -267,28 +277,39 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.ancestors, (context, payload) => {
     return context.json({
-      threads: listThreadAncestors(deps.db, payload.threadIds),
+      threads: listThreadAncestors(
+        viewDeps(context, deps).db,
+        payload.threadIds,
+      ),
     } satisfies ThreadAncestorsListResponse);
   });
 
   post(routes.descendants, (context, payload) => {
     return context.json({
-      threads: listThreadDescendants(deps.db, payload.threadIds, {
-        includeArchived: payload.includeArchived ?? false,
-        includeHidden: payload.includeHidden ?? false,
-      }),
+      threads: listThreadDescendants(
+        viewDeps(context, deps).db,
+        payload.threadIds,
+        {
+          includeArchived: payload.includeArchived ?? false,
+          includeHidden: payload.includeHidden ?? false,
+        },
+      ),
     } satisfies ThreadDescendantsListResponse);
   });
 
   post(routes.cascade, (context, payload) => {
     return context.json({
-      threads: listThreadCascades(deps.db, payload.threadIds, payload.action),
+      threads: listThreadCascades(
+        viewDeps(context, deps).db,
+        payload.threadIds,
+        payload.action,
+      ),
     } satisfies ThreadCascadeListResponse);
   });
 
   post(routes.pluginMetadata.list, (context, payload) => {
     const { threads, corruptThreadIds } = listPluginThreadMetadata(
-      deps.db,
+      viewDeps(context, deps).db,
       payload.pluginId,
       payload.threadIds,
     );
@@ -302,8 +323,20 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.running, (context) => {
     return context.json(
-      listRunningThreadsWithIntendedHosts(deps) satisfies ThreadRunningResponse,
+      listRunningThreadsWithIntendedHosts(
+        viewDeps(context, deps),
+      ) satisfies ThreadRunningResponse,
     );
+  });
+
+  get(routes.sidebarPage, (context, query) => {
+    const view = viewDeps(context, deps);
+    if (query.sectionId) requireThreadSection(view, query.sectionId);
+    const { rows, nextCursor } = readSidebarThreadPage(view, query);
+    return context.json({
+      threads: toThreadListEntryResponses(view, { threads: rows }),
+      nextCursor,
+    });
   });
 
   get(routes.list, (context, query) => {
@@ -321,10 +354,11 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
         "sectionId and unsectioned cannot be used together",
       );
     }
+    const view = viewDeps(context, deps);
     if (query.sectionId) {
-      requireThreadSection(deps, query.sectionId);
+      requireThreadSection(view, query.sectionId);
     }
-    const threads = listThreadsWithPendingInteractionState(deps.db, {
+    const threads = listThreadsWithPendingInteractionState(view.db, {
       ...(query.projectId ? { projectId: query.projectId } : {}),
       ...(query.environmentId ? { environmentId: query.environmentId } : {}),
       ...(query.hostId ? { hostId: query.hostId } : {}),
@@ -346,7 +380,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(offset !== undefined ? { offset } : {}),
     });
     return context.json(
-      toThreadListEntryResponses(deps, { threads }) satisfies ThreadListEntry[],
+      toThreadListEntryResponses(view, { threads }) satisfies ThreadListEntry[],
     );
   });
 
@@ -360,9 +394,10 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       );
     }
     const limitPerGroup = parseSearchLimitPerGroup(query.limitPerGroup);
+    const view = viewDeps(context, deps);
     return context.json(
-      buildThreadSearchResponse(deps, {
-        ...searchThreadsWithPendingInteractionState(deps.db, {
+      buildThreadSearchResponse(view, {
+        ...searchThreadsWithPendingInteractionState(view.db, {
           query: searchQuery,
           limitPerGroup,
         }),
@@ -373,10 +408,10 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   post(routes.resolveMentions, (context, payload) => {
     const uniqueThreadIds = [...new Set(payload.threadIds)];
     const rowsById = new Map(
-      listThreadMentionRowsByIds(deps.db, uniqueThreadIds).map((thread) => [
-        thread.id,
-        thread,
-      ]),
+      listThreadMentionRowsByIds(
+        viewDeps(context, deps).db,
+        uniqueThreadIds,
+      ).map((thread) => [thread.id, thread]),
     );
     const resolved = uniqueThreadIds.flatMap((threadId) => {
       const thread = rowsById.get(threadId);
@@ -395,25 +430,52 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.create, async (context, payload) => {
+    const view = viewDeps(context, deps);
+    const userId = memberOf(context, deps.db);
     if (payload.sectionId) {
-      requireThreadSection(deps, payload.sectionId);
+      requireThreadSection(view, payload.sectionId);
     }
     const thread = await createThreadFromRequest(deps, {
       ...payload,
+      // The columns on the thread are the owner's own pins and sections.
+      ...(userId === null ? {} : { sectionId: undefined, pinned: undefined }),
+      ...attributeToVerifiedCaller(deps.logger, getRequestSource(context), {
+        senderThreadId: payload.senderThreadId,
+        originPluginId: payload.originPluginId,
+      }),
+      createdByUserId: getRequestUser(context),
       origin: payload.origin,
     });
-    return context.json(toThreadResponseFromThread(deps, { thread }), 201);
+    if (userId !== null) {
+      setMemberThreadState(deps.db, {
+        userId,
+        threadId: thread.id,
+        set: {
+          lastReadAt: Date.now(),
+          ...(payload.sectionId ? { sectionId: payload.sectionId } : {}),
+        },
+      });
+      if (payload.pinned === true)
+        pinMemberThread(deps.db, viewDeps(context, deps).db, {
+          userId,
+          threadId: thread.id,
+        });
+    }
+    return context.json(toOwnThreadResponse(context, deps, thread), 201);
   });
 
   post(routes.fork, async (context, payload) => {
-    const thread = await createThreadForkFromRequest(deps, payload);
-    return context.json(toThreadResponseFromThread(deps, { thread }), 201);
+    const thread = await createThreadForkFromRequest(deps, payload, {
+      createdByUserId: getRequestUser(context),
+    });
+    return context.json(toOwnThreadResponse(context, deps, thread), 201);
   });
 
   get(routes.get, (context, query) => {
-    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const view = viewDeps(context, deps);
+    const thread = requirePublicThread(view.db, context.req.param("id"));
     return context.json(
-      buildThreadResponse(deps, {
+      buildThreadResponse(view, {
         includes: parseThreadIncludes(query),
         thread,
       }),
@@ -471,7 +533,19 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       metadataUpdate.title = payload.title;
     }
     const sectionId = payload.sectionId;
-    if (sectionId !== undefined) {
+    const userId = memberOf(context, deps.db);
+    if (userId !== null) {
+      if (sectionId !== undefined) {
+        if (sectionId !== null)
+          requireThreadSection(viewDeps(context, deps), sectionId);
+        setMemberThreadState(deps.db, {
+          userId,
+          threadId: thread.id,
+          set: { sectionId },
+        });
+        deps.hub.notifyPersonOfThread(userId, thread.id, ["title-changed"]);
+      }
+    } else if (sectionId !== undefined) {
       if (sectionId !== null) {
         requireThreadSection(deps, sectionId);
       }
@@ -514,7 +588,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       });
     }
 
-    return context.json(toThreadResponseFromThread(deps, { thread: updated }));
+    return context.json(toOwnThreadResponse(context, deps, updated));
   });
 
   del(routes.delete, async (context, payload) => {

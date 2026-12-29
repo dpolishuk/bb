@@ -55,6 +55,7 @@ interface SendServerPlacedThreadMessageArgs {
   inputGroups?: PromptInput[][];
   originPluginId: string | null;
   retryOf?: TurnRequestRetryMarker;
+  senderUserId: string | null;
   steer: ServerPlacedSteer | null;
   systemNotice: QueuedMessageSystemNotice | null;
   thread: Thread;
@@ -139,24 +140,39 @@ const submissionsInOrder = new WeakMap<
   Map<string, Promise<void>>
 >();
 
-function submitServerPlacedTurnInOrder(
-  deps: ServerPlacedDeps,
-  args: SubmitServerPlacedTurnArgs,
-): Promise<void> {
-  const ofBridge =
-    submissionsInOrder.get(args.bridge) ?? new Map<string, Promise<void>>();
-  submissionsInOrder.set(args.bridge, ofBridge);
-  const threadId = args.thread.id;
-  const submitted = (ofBridge.get(threadId) ?? Promise.resolve()).then(() =>
-    submitServerPlacedTurn(deps, args),
+function submissionsOf(
+  bridge: ServerBridgeRuntime,
+): Map<string, Promise<void>> {
+  const ofBridge = submissionsInOrder.get(bridge) ?? new Map();
+  submissionsInOrder.set(bridge, ofBridge);
+  return ofBridge;
+}
+
+function holdSubmissionsUntil(
+  bridge: ServerBridgeRuntime,
+  threadId: string,
+  work: Promise<unknown>,
+): void {
+  const ofBridge = submissionsOf(bridge);
+  const settled = Promise.allSettled([ofBridge.get(threadId), work]).then(
+    () => undefined,
   );
-  const settled = submitted.catch(() => undefined);
   ofBridge.set(threadId, settled);
   void settled.then(() => {
     if (ofBridge.get(threadId) === settled) {
       ofBridge.delete(threadId);
     }
   });
+}
+
+function submitServerPlacedTurnInOrder(
+  deps: ServerPlacedDeps,
+  args: SubmitServerPlacedTurnArgs,
+): Promise<void> {
+  const threadId = args.thread.id;
+  const earlier = submissionsOf(args.bridge).get(threadId) ?? Promise.resolve();
+  const submitted = earlier.then(() => submitServerPlacedTurn(deps, args));
+  holdSubmissionsUntil(args.bridge, threadId, submitted);
   return submitted;
 }
 
@@ -175,6 +191,7 @@ async function submitServerPlacedTurn(
     const turn = {
       clientRequestId: args.requestId,
       dynamicTools: config.dynamicTools,
+      dynamicToolNamespaces: config.dynamicToolNamespaces,
       input: args.input,
       instructionMode: config.instructionMode,
       instructions: config.instructions,
@@ -263,6 +280,7 @@ export function sendServerPlacedThreadMessage(
     input: args.input,
     inputGroups: args.inputGroups,
     originPluginId: args.originPluginId,
+    senderUserId: args.senderUserId,
     queueInTransaction: ({ tx }) => {
       const lifecycleDeps = { db: tx, hub: deps.hub, logger: deps.logger };
       if (thread.status === "pending") {
@@ -335,9 +353,9 @@ export async function stopServerPlacedThread(
   let stopped = bridge !== null;
   if (bridge !== null) {
     try {
-      ({ providerCheckpointId } = await bridge.stopThread({
-        threadId: thread.id,
-      }));
+      const stopping = bridge.stopThread({ threadId: thread.id });
+      holdSubmissionsUntil(bridge, thread.id, stopping);
+      ({ providerCheckpointId } = await stopping);
     } catch (error) {
       stopped = false;
       deps.logger.warn(

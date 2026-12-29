@@ -33,6 +33,7 @@ import {
 import {
   cancelEnvironmentProvision,
   provisionEnvironment,
+  retireEnvironment,
 } from "./command-handlers/environment.js";
 import {
   inspectHostGitCheckout,
@@ -52,14 +53,12 @@ import {
 import {
   browseHostDirectory,
   checkHostPathsExist,
-  listHostFiles,
-  listHostPaths,
   readHostFile,
   readHostFileChunk,
 } from "./command-handlers/host-files.js";
 import { writeHostFile } from "./command-handlers/file-write.js";
-import { discoverRepos } from "./command-handlers/discover-repos.js";
-import { findGitRepos } from "./command-handlers/find-git-repos.js";
+import { runFolderWalk } from "./folder-walker.js";
+import type { FolderWalkCommand } from "./folder-walk-messages.js";
 import {
   mkdirHostPath,
   moveHostPath,
@@ -252,8 +251,11 @@ async function readProviderCliInstallEvents(
     if (result.done) {
       break;
     }
-    buffer += decoder.decode(result.value, { stream: true });
-    buffer = collectProviderCliInstallEventLines(buffer, events);
+    const text = decoder.decode(result.value, { stream: true });
+    buffer += text;
+    if (text.includes("\n")) {
+      buffer = collectProviderCliInstallEventLines(buffer, events);
+    }
   }
 
   buffer += decoder.decode();
@@ -673,6 +675,14 @@ const commandHandlers: CommandHandlerMap = {
   },
 };
 
+function walkFolders<TCommand extends FolderWalkCommand>(
+  command: TCommand,
+  _options: CommandDispatchOptions,
+  signal: AbortSignal,
+) {
+  return runFolderWalk(command, signal);
+}
+
 const onlineRpcHandlers: OnlineRpcHandlerMap = {
   "desktop.broker.prove": async (command, options) => {
     if (!options.desktopBrowserBroker)
@@ -681,6 +691,7 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
   },
   "environment.hook.run": runEnvironmentHook,
   "environment.hook.cancel": cancelEnvironmentHook,
+  "environment.retire": retireEnvironment,
   "environment.inspect_cleanup": inspectEnvironmentCleanup,
   "desktop.browser.list_instances": forwardDesktopBrowserCommand,
   "desktop.browser.list_tabs": forwardDesktopBrowserCommand,
@@ -699,16 +710,14 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
     }
     return options.ensureConnectTunnelIdentity();
   },
-  "host.list_files": (command, _options, signal) =>
-    listHostFiles(command, signal),
-  "host.list_paths": (command, _options, signal) =>
-    listHostPaths(command, signal),
+  "host.list_files": walkFolders,
+  "host.list_paths": walkFolders,
   "host.mkdir": mkdirHostPath,
   "host.move_path": moveHostPath,
   "host.remove_path": removeHostPath,
   "host.browse_directory": browseHostDirectory,
   "host.paths_exist": checkHostPathsExist,
-  "host.find_git_repos": findGitRepos,
+  "host.find_git_repos": walkFolders,
   "project.inspect": async (command, options) =>
     inspectProjectPath(
       command.path,
@@ -779,12 +788,7 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
         options,
       ),
     }),
-  "host.discover_repos": (command) =>
-    discoverRepos({
-      maxDepth: command.maxDepth,
-      sinceDays: command.sinceDays,
-      limit: command.limit,
-    }),
+  "host.discover_repos": walkFolders,
   "provider.installation.status": async (command, options) => {
     const bridgeLaunch = await resolveRuntimeBridgeLaunch(
       command.bridgeLaunch,
@@ -835,7 +839,7 @@ export async function dispatchCommand<
     ) {
       throw new ExpectedCommandDispatchError(
         "path_not_found",
-        `Workspace directory does not exist: ${workspaceContext.workspacePath}`,
+        `Folder does not exist: ${workspaceContext.workspacePath}`,
       );
     }
     throwExpectedWorkspacePathNotFoundOrRethrow(error);

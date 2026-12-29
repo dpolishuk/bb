@@ -4,6 +4,15 @@ type ReleaseMeta = {
 };
 
 export const RELEASE_META: Record<string, ReleaseMeta> = {
+  "0.52.1": {
+    date: "December 28, 2026",
+    headline: "Desktop security fix, a reasoning slider, and steadier reading",
+  },
+  "0.52.0": {
+    date: "December 10, 2026",
+    headline:
+      "Lower CPU, faster startup, and steadier turns — plus bb harness, MCP connections, device sign-in, and bulk reply",
+  },
   "0.51.0": {
     date: "December 2, 2026",
     headline: "Warm worktrees, multi-folder projects, and new agents",

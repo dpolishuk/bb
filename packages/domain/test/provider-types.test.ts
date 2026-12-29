@@ -13,6 +13,7 @@ describe("provider info schema", () => {
       supportsThreadRename: true,
       supportsServiceTier: true,
       supportsNativeUserQuestion: false,
+      supportsSubagentMessaging: false,
       supportsFork: true,
       supportsSessionRewind: true,
       modelCatalogScope: "workspace",

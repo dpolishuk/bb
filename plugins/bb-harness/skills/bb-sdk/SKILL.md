@@ -29,10 +29,10 @@ This page lists the names only. Before calling a method whose arguments you do n
 
 ## What a script cannot call
 
-9 of the 283 methods cannot work from a script. Calling one fails with the reason and what to use instead.
+11 of the 311 methods cannot work from a script. Calling one fails with the reason and what to use instead.
 
 - They subscribe to live events: `experimental_desktopBrowsers.subscribe`, `subscribe`.
-- They need a function as an argument: `experimental_access.pairDevice`.
+- They need a function as an argument: `experimental_access.pairDevice`, `experimental_people.joinDevice`, `plugins.callService`.
 - They take or return file bytes: `experimental_server.export`, `projects.attachments.read`, `projects.attachments.upload`, `system.transcribeVoice`, `threads.experimental_export`, `threads.experimental_import`.
 
 ## environments
@@ -52,6 +52,12 @@ Detail in `references/experimental_access.md`: `createPairing`, `listCredentials
 the browser panes of the desktop app.
 
 Detail in `references/experimental_desktopBrowsers.md`: `acquireControl`, `captureTab`, `closeTab`, `createTab`, `importCookies`, `listImportSources`, `listInstances`, `listTabs`, `openConnection`, `releaseControl`, `revealTab`, ~~`subscribe`~~
+
+## experimental_people
+
+experimental_people.
+
+Detail in `references/experimental_people.md`: `access`, `createInvite`, `join`, ~~`joinDevice`~~, `list`, `listInvites`, `log`, `me`, `presence`, `previewInvite`, `questions`, `remove`, `rename`, `revokeInvite`, `setPluginAudience`, `setPrivate`, `setRole`, `shared`, `shareMachine`, `writeNote`
 
 ## experimental_promptHistory
 
@@ -87,13 +93,13 @@ Detail in `references/hosts.md`: `cloneDefaultPath`, `createJoinCode`, `delete`,
 
 installed plugins, their settings and commands.
 
-Detail in `references/plugins.md`: `applyUpdate`, `callRpc`, `catalog.install`, `catalog.installPlan`, `catalog.search`, `catalog.startInstall`, `catalog.status`, `checkUpdates`, `disable`, `enable`, `experimental_discoverRpc`, `experimental_getSafeMode`, `experimental_pruneCache`, `experimental_setSafeMode`, `experimental_startUpdate`, `experimental_updateJobs.get`, `experimental_updateJobs.list`, `getSettings`, `getSource`, `install`, `installJobs.cancel`, `installJobs.get`, `installJobs.list`, `list`, `listUpdateResults`, `marketplaces.add`, `marketplaces.list`, `marketplaces.refresh`, `marketplaces.remove`, `marketplaces.setEnabled`, `reload`, `remove`, `startInstall`, `token`, `updateSettings`
+Detail in `references/plugins.md`: `applyUpdate`, `callRpc`, ~~`callService`~~, `catalog.install`, `catalog.installPlan`, `catalog.search`, `catalog.startInstall`, `catalog.status`, `checkUpdates`, `chooseService`, `disable`, `enable`, `experimental_discoverRpc`, `experimental_getSafeMode`, `experimental_pruneCache`, `experimental_setSafeMode`, `experimental_startUpdate`, `experimental_updateJobs.get`, `experimental_updateJobs.list`, `getSettings`, `getSource`, `install`, `installJobs.cancel`, `installJobs.get`, `installJobs.list`, `list`, `listServices`, `listUpdateResults`, `marketplaces.add`, `marketplaces.list`, `marketplaces.refresh`, `marketplaces.remove`, `marketplaces.setEnabled`, `reload`, `remove`, `startInstall`, `token`, `updateSettings`
 
 ## projects
 
 projects, their sources, settings and automations.
 
-Detail in `references/projects.md`: `attachments.copy`, ~~`attachments.read`~~, ~~`attachments.upload`~~, `branches`, `commands`, `create`, `defaultExecutionOptions`, `delete`, `deleteMachineEnvironmentVariable`, `fileContent`, `files`, `get`, `list`, `machineEnvironment`, `paths`, `promptHistory`, `reorder`, `replaceMachineEnvironment`, `setMachineEnvironmentVariable`, `sidebarBootstrap`, `sources.add`, `sources.delete`, `sources.experimental_folders.add`, `sources.experimental_folders.list`, `sources.experimental_folders.remove`, `sources.experimental_folders.update`, `sources.update`, `update`
+Detail in `references/projects.md`: `attachments.copy`, ~~`attachments.read`~~, ~~`attachments.upload`~~, `branches`, `commands`, `create`, `defaultExecutionOptions`, `delete`, `deleteMachineEnvironmentVariable`, `fileContent`, `files`, `get`, `list`, `machineEnvironment`, `newThreadExecution`, `paths`, `promptHistory`, `reorder`, `replaceMachineEnvironment`, `setMachineEnvironmentVariable`, `sidebarBootstrap`, `sources.add`, `sources.delete`, `sources.experimental_folders.add`, `sources.experimental_folders.list`, `sources.experimental_folders.remove`, `sources.experimental_folders.update`, `sources.update`, `update`
 
 ## providers
 
@@ -147,7 +153,7 @@ Detail in `references/threadSections.md`: `create`, `delete`, `list`, `update`
 
 threads: read, start, send to, stop, organise.
 
-Detail in `references/threads.md`: `archive`, `archiveAll`, `cancelPlan`, `childSummary`, `clearContext`, `clearGoal`, `compact`, `context`, `conversationOutline`, `count`, `defaultExecutionOptions`, `delete`, `editMessage`, ~~`experimental_export`~~, `experimental_headState`, ~~`experimental_import`~~, `experimental_listAncestors`, `experimental_listCascade`, `experimental_listDescendants`, `experimental_listPluginMetadata`, `experimental_regenerateTitle`, `fork`, `get`, `getPluginMetadata`, `list`, `listRunning`, `markRead`, `markUnread`, `message`, `open`, `output`, `paneAction`, `pin`, `promptHistory`, `reorderPinned`, `resolveMentions`, `restoreEnvironment`, `retry`, `search`, `send`, `spawn`, `stop`, `storageFiles`, `storageLocation`, `storagePaths`, `timeline`, `timelineTurnSummaryDetails`, `unarchive`, `unpin`, `update`, `updatePluginMetadata`, `wait`
+Detail in `references/threads.md`: `archive`, `archiveAll`, `cancelPlan`, `childSummary`, `clearContext`, `clearGoal`, `compact`, `context`, `conversationOutline`, `count`, `defaultExecutionOptions`, `delete`, `editMessage`, ~~`experimental_export`~~, `experimental_headState`, ~~`experimental_import`~~, `experimental_listAncestors`, `experimental_listCascade`, `experimental_listDescendants`, `experimental_listPluginMetadata`, `experimental_regenerateTitle`, `fork`, `get`, `getPluginMetadata`, `list`, `listRunning`, `markRead`, `markUnread`, `message`, `open`, `output`, `paneAction`, `pin`, `promptHistory`, `reorderPinned`, `resolveMentions`, `restoreEnvironment`, `retry`, `search`, `send`, `sidebarPage`, `spawn`, `stop`, `storageFiles`, `storageLocation`, `storagePaths`, `timeline`, `timelineTurnSummaryDetails`, `unarchive`, `unpin`, `update`, `updatePluginMetadata`, `wait`
 
 Detail in `references/threads.events.md`: `events.list`, `events.wait`
 
@@ -160,5 +166,7 @@ Detail in `references/threads.interactions.md`: `interactions.cancel`, `interact
 Detail in `references/threads.queue.md`: `queue.list`
 
 Detail in `references/threads.queuedMessages.md`: `queuedMessages.create`, `queuedMessages.delete`, `queuedMessages.experimental_holdForEdit`, `queuedMessages.experimental_releaseEditHold`, `queuedMessages.list`, `queuedMessages.reorder`, `queuedMessages.send`, `queuedMessages.setGroupBoundary`, `queuedMessages.update`
+
+Detail in `references/threads.subagents.md`: `subagents.cancel`, `subagents.list`, `subagents.tell`
 
 Detail in `references/threads.tabs.md`: `tabs.get`, `tabs.update`

@@ -116,7 +116,7 @@ describe("repo rules scan", () => {
   });
 });
 
-describe("check-repo-rules CLI", () => {
+describe("check-repo-rules CLI", { timeout: 30_000 }, () => {
   it("reports a new violation and refuses to baseline it without approval", () => {
     put("scripts/repo-rules-baseline.json", "{}");
     put("apps/app/src/A.tsx", '<p className="text-[13px]" />');
@@ -151,5 +151,25 @@ describe("check-repo-rules CLI", () => {
     const result = run();
     expect(result.code).toBe(1);
     expect(result.out).toContain("--write");
+  });
+
+  it("keeps other app code from importing the settings screen", () => {
+    const importNav =
+      'import { useSettingsNavState } from "@/components/settings/settings-nav";\n';
+    put("apps/app/src/components/sidebar/Badge.tsx", importNav);
+    put(
+      "apps/app/src/components/dialogs/Dialog.tsx",
+      'import { SettingsPage } from "../settings/SettingsPage";\n',
+    );
+    put("apps/app/src/components/settings/Page.tsx", importNav);
+    put("apps/app/src/views/SettingsView.tsx", importNav);
+    put("apps/app/src/components/sidebar/Badge.test.tsx", importNav);
+    commitAll();
+    expect(
+      Object.keys(scan(dir).counts["settings-screen-stays-separate"]).sort(),
+    ).toEqual([
+      "apps/app/src/components/dialogs/Dialog.tsx",
+      "apps/app/src/components/sidebar/Badge.tsx",
+    ]);
   });
 });

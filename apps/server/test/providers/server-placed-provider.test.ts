@@ -1,15 +1,18 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { environments, getThread as readThread, hosts } from "@bb/db";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
+import { createDeferredPromise } from "@bb/test-helpers";
 import { textInput } from "../helpers/prompt-input.js";
 import {
   api,
   completedTurns,
+  contextClears,
   createServerPlacedThread,
   getThread,
   send,
+  sendClearCommand,
   storedRows,
   storedTypes,
   waitFor,
@@ -75,10 +78,12 @@ describe("a provider placed in the bb server", () => {
   it("D2: a server-placed provider supplies its own model list with no machine, its default is the model of a thread that names none, and ProviderInfo says where it runs", async () => {
     const globals = globalThis as {
       __echoServerModels?: readonly string[] | "broken";
+      __echoServerSelectedOnlyModels?: readonly string[];
     };
     interface Options {
       providers: { id: string; placement?: string }[];
       models: { model: string; isDefault: boolean }[];
+      selectedOnlyModels: { model: string; isDefault: boolean }[];
       modelLoadError: { code: string; detail: string | null } | null;
     }
     const options = () =>
@@ -103,6 +108,7 @@ describe("a provider placed in the bb server", () => {
       ).toBe("server");
 
       globals.__echoServerModels = ["first", "second-default", "third"];
+      globals.__echoServerSelectedOnlyModels = ["dated-20251001"];
       const offered = await options();
       expect(
         offered.models.map((model) => [model.model, model.isDefault]),
@@ -111,6 +117,15 @@ describe("a provider placed in the bb server", () => {
         ["second-default", true],
         ["third", false],
       ]);
+      expect(offered.selectedOnlyModels.map((model) => model.model)).toEqual([
+        "dated-20251001",
+      ]);
+      for (const model of [...offered.models, ...offered.selectedOnlyModels]) {
+        expect(model).toMatchObject({
+          routeProviderId: "echo-route",
+          routeProviderLabel: "Echo Route",
+        });
+      }
       const unnamed = await createThread(harness, "which model am I");
       await waitForTimeline(harness, unnamed.id, "echo: which model am I");
       expect(modelAsked(unnamed.id)).toEqual(["second-default"]);
@@ -147,6 +162,65 @@ describe("a provider placed in the bb server", () => {
       });
     } finally {
       delete globals.__echoServerModels;
+      delete globals.__echoServerSelectedOnlyModels;
+    }
+  });
+
+  it("D2b: a server-placed provider's models carry the session options it offers, and the choices made at creation reach its bridge", async () => {
+    const globals = globalThis as {
+      __echoServerModels?: readonly string[];
+      __echoServerModelOptions?: readonly unknown[];
+    };
+    const account = {
+      id: "account:echo",
+      label: "Echo account",
+      type: "select",
+      value: "home",
+      values: [
+        {
+          id: "home",
+          label: "Home",
+          description: "The account new threads use",
+        },
+        { id: "work", label: "Work" },
+      ],
+    };
+    const options = () =>
+      api<{ models: { model: string; sessionOptions?: unknown[] }[] }>(
+        harness,
+        "GET",
+        `/system/execution-options?providerId=${PROVIDER_ID}`,
+      );
+    try {
+      globals.__echoServerModels = ["first-default"];
+      globals.__echoServerModelOptions = [account];
+      expect((await options()).models).toMatchObject([
+        { model: "first-default", sessionOptions: [account] },
+      ]);
+
+      const thread = await createServerPlacedThread(
+        harness,
+        PROVIDER_ID,
+        "on the work account",
+        { sessionOptions: { "account:echo": "work" } },
+      );
+      await waitForTimeline(harness, thread.id, "echo: on the work account");
+      expect(
+        bridgeLog().find(
+          (entry) =>
+            entry.threadId === thread.id && entry.call === "threadStart",
+        )?.detail,
+      ).toMatchObject({ sessionOptions: { "account:echo": "work" } });
+
+      globals.__echoServerModelOptions = [
+        { id: "account:echo", type: "select" },
+      ];
+      expect((await options()).models).toEqual([
+        expect.not.objectContaining({ sessionOptions: expect.anything() }),
+      ]);
+    } finally {
+      delete globals.__echoServerModels;
+      delete globals.__echoServerModelOptions;
     }
   });
 
@@ -230,6 +304,113 @@ describe("a provider placed in the bb server", () => {
       "threadResume",
       "turnStart",
     ]);
+  });
+
+  it("A3: a turn the bridge opens by itself after a stop is recorded to its end when a message is sent as a new turn into it", async () => {
+    const thread = await createThread(harness, "slow outlive the stop");
+    await waitForTimeline(harness, thread.id, "working on: slow outlive");
+    await api(harness, "POST", `/threads/${thread.id}/stop`);
+    await waitForStatus(harness, thread.id, "idle");
+    await api(harness, "POST", `/threads/${thread.id}/archive-all`, {});
+    await waitForTimeline(harness, thread.id, "still working");
+    await api(harness, "POST", `/threads/${thread.id}/unarchive`, {});
+    await send(harness, thread.id, "carry on");
+
+    await waitForTimeline(harness, thread.id, "finished after the stop");
+    await waitForStatus(harness, thread.id, "idle");
+    expect(completedTurns(harness, thread.id)).toEqual([
+      "interrupted",
+      "completed",
+    ]);
+    const rows = storedRows(harness, thread.id);
+    const [, opened] = rows.filter((row) => row.type === "turn/started");
+    expect(
+      rows
+        .filter((row) => row.type === "turn/input/accepted")
+        .map((row) => row.turnId),
+    ).toContain(opened?.turnId);
+    expect(
+      rows
+        .filter((row) => row.type === "client/turn/requested")
+        .map((row) => (row.data.target as { kind: string }).kind),
+    ).toEqual(["thread-start", "new-turn"]);
+  });
+
+  it("holds a new message until the retried stop of its thread is done", async () => {
+    const bridge = harness.deps.providerRegistry.get(PROVIDER_ID)?.serverBridge;
+    if (!bridge) throw new Error("Missing echo bridge");
+    const submit = bridge.submitTurn.bind(bridge);
+    const stop = bridge.stopThread.bind(bridge);
+    const start = createDeferredPromise<void>();
+    const stopping = createDeferredPromise<void>();
+    const order: string[] = [];
+    vi.spyOn(bridge, "submitTurn").mockImplementation(async (turn) => {
+      order.push("submit");
+      if (order.length === 1) await start.promise;
+      return submit(turn);
+    });
+
+    const target = await createThread(harness, "slow start");
+    await waitFor("submission", () => order.length === 1);
+    await api(harness, "POST", `/threads/${target.id}/stop`);
+    vi.spyOn(bridge, "stopThread").mockImplementation(async (args) => {
+      order.push("stop begins");
+      await stopping.promise;
+      const answer = await stop(args);
+      order.push("stop ends");
+      return answer;
+    });
+    start.resolve();
+    await waitFor("the retried stop", () => order.includes("stop begins"));
+
+    await api(harness, "POST", `/threads/${target.id}/send`, {
+      input: [{ type: "text", text: "instant reply", mentions: [] }],
+      mode: "auto",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(order).toEqual(["submit", "stop begins"]);
+
+    stopping.resolve();
+    await waitFor("the new turn to complete", () =>
+      completedTurns(harness, target.id).includes("completed"),
+    );
+    expect(order).toEqual(["submit", "stop begins", "stop ends", "submit"]);
+    await waitFor(
+      "the thread to be idle",
+      async () => (await getThread(harness, target.id)).status === "idle",
+    );
+  });
+
+  it("keeps storing events for another thread when a stopped request starts late", async () => {
+    const bridge = harness.deps.providerRegistry.get(PROVIDER_ID)?.serverBridge;
+    if (!bridge) throw new Error("Missing echo bridge");
+    const submit = bridge.submitTurn.bind(bridge);
+    const gate = createDeferredPromise<void>();
+    const submitting = vi
+      .spyOn(bridge, "submitTurn")
+      .mockImplementationOnce(async (turn) => {
+        await gate.promise;
+        return submit(turn);
+      });
+
+    const target = await createThread(harness, "slow start");
+    await waitFor("submission", () => submitting.mock.calls.length === 1);
+    expect(storedTypes(harness, target.id)).not.toContain("turn/started");
+    await api(harness, "POST", `/threads/${target.id}/stop`);
+    submitting.mockRestore();
+    gate.resolve();
+    await waitFor("the late turn to be stopped", () =>
+      bridgeCalls(target.id).includes("threadStop"),
+    );
+
+    const other = await createThread(harness, "instant reply");
+    await waitFor("the other turn to reach the bridge", () =>
+      bridgeCalls(other.id).includes("turnStart"),
+    );
+    await waitFor("the other thread's completion", () =>
+      completedTurns(harness, other.id).includes("completed"),
+    );
+    expect((await getThread(harness, target.id)).status).toBe("idle");
   });
 
   it("A4: the bridge opens a turn by itself with no user message", async () => {
@@ -422,6 +603,46 @@ describe("a provider placed in the bb server", () => {
       "interrupted",
       "completed",
     ]);
+  });
+
+  it("A7: clearing the context, by the route or by /clear, starts a new provider thread with no environment", async () => {
+    const thread = await createThread(harness, "hello server");
+    await waitForTimeline(harness, thread.id, "echo: hello server");
+    await waitForStatus(harness, thread.id, "idle");
+
+    await api(harness, "POST", `/threads/${thread.id}/context/clear`);
+    expect(contextClears(harness, thread.id)).toBe(1);
+    await send(harness, thread.id, "after the route clear");
+    await waitForTimeline(harness, thread.id, "echo: after the route clear");
+    await waitForStatus(harness, thread.id, "idle");
+
+    await expect(sendClearCommand(harness, thread.id)).resolves.toEqual({
+      ok: true,
+      delivery: "sent",
+      messageSequence: null,
+    });
+    expect(contextClears(harness, thread.id)).toBe(2);
+    await send(harness, thread.id, "after the command clear");
+    await waitForTimeline(harness, thread.id, "echo: after the command clear");
+    await waitForStatus(harness, thread.id, "idle");
+
+    expect(completedTurns(harness, thread.id)).toEqual([
+      "completed",
+      "completed",
+      "completed",
+    ]);
+    expect(bridgeCalls(thread.id)).toEqual([
+      "threadStart",
+      "turnStart",
+      "threadStart",
+      "turnStart",
+      "threadStart",
+      "turnStart",
+    ]);
+    expect(await getThread(harness, thread.id)).toMatchObject({
+      environmentId: null,
+      status: "idle",
+    });
   });
 
   it("runs a plugin tool the bridge calls and settles a turn the bridge refuses", async () => {

@@ -11,6 +11,7 @@ import {
   createDesktopWindowFactory,
   type DesktopBrowserWindow,
   type DesktopBrowserWindowCreator,
+  type DesktopWindowNavigationEvent,
   type DesktopWindowOpenHandler,
   type DesktopWindowOpenDevToolsOptions,
   type DesktopWindowWebContents,
@@ -51,6 +52,8 @@ afterEach(async () => {
   }
 });
 
+const RESPONSE_TIMEOUT_MS = 30_000;
+
 class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   public devToolsOpenCount = 0;
   public id: number;
@@ -72,6 +75,12 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   public windowOpenHandler: DesktopWindowOpenHandler | null = null;
   public readonly zoomFactors: number[] = [];
   public readonly domReadyListeners: Array<() => void> = [];
+  public readonly navigateListeners = new Set<() => void>();
+  public readonly mainFrame = { url: "" };
+  public readonly willNavigateListeners: Array<
+    (event: DesktopWindowNavigationEvent) => void
+  > = [];
+  public stopCount = 0;
   public readonly themeColorListeners: Array<
     (event: Event, color: string | null) => void
   > = [];
@@ -94,7 +103,11 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
     }
   }
 
-  on(eventName: "dom-ready", listener: () => void): void;
+  on(eventName: "dom-ready" | "did-navigate", listener: () => void): void;
+  on(
+    eventName: "will-navigate",
+    listener: (event: DesktopWindowNavigationEvent) => void,
+  ): void;
   on(...args: Parameters<DesktopContextMenuWebContents["on"]>): void;
   on(
     eventName: "did-change-theme-color",
@@ -102,7 +115,8 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   ): void;
   on(
     ...args:
-      | ["dom-ready", () => void]
+      | ["dom-ready" | "did-navigate", () => void]
+      | ["will-navigate", (event: DesktopWindowNavigationEvent) => void]
       | Parameters<DesktopContextMenuWebContents["on"]>
       | ["did-change-theme-color", (event: Event, color: string | null) => void]
   ): void {
@@ -111,9 +125,25 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
       this.contextMenuListeners.push(listener);
     } else if (eventName === "dom-ready") {
       this.domReadyListeners.push(listener);
+    } else if (eventName === "will-navigate") {
+      this.willNavigateListeners.push(listener);
+    } else if (eventName === "did-navigate") {
+      this.navigateListeners.add(listener);
     } else {
       this.themeColorListeners.push(listener);
     }
+  }
+
+  off(_eventName: "did-navigate", listener: () => void): void {
+    this.navigateListeners.delete(listener);
+  }
+
+  emitNavigate(): void {
+    for (const listener of this.navigateListeners) listener();
+  }
+
+  stop(): void {
+    this.stopCount += 1;
   }
 
   copyImageAt(): void {}
@@ -332,6 +362,7 @@ async function createFactoryHarness(
       return false;
     },
     openExternalUrl() {},
+    leavesBbServer: () => false,
     onWindowCreated() {},
     shouldCloseWindow: () => true,
     preloadPath: "/tmp/preload.cjs",
@@ -469,7 +500,10 @@ describe("desktop window factory", () => {
           url,
         });
       };
-      const loading = factory.loadUrl({ url: "data:text/html,loading" });
+      const loading = factory.loadUrl({
+        responseTimeoutMs: null,
+        url: "data:text/html,loading",
+      });
       if (rejects) {
         await expect(loading).rejects.toThrow(`(${errno})`);
       } else {
@@ -477,6 +511,97 @@ describe("desktop window factory", () => {
       }
     },
   );
+
+  it("fails a load with ERR_TIMED_OUT when the server sends no response", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0];
+    if (!window) throw new Error("Expected a window");
+    window.loadURL = (url: string) =>
+      new Promise((_resolve, reject) => {
+        window.webContents.stop = () => {
+          window.webContents.stopCount += 1;
+          reject(
+            Object.assign(new Error(`ERR_FAILED (-2) loading '${url}'`), {
+              code: "ERR_FAILED",
+              errno: -2,
+              url,
+            }),
+          );
+        };
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: RESPONSE_TIMEOUT_MS,
+        url: "https://bb.example.com/",
+      });
+      const failed = expect(loading).rejects.toMatchObject({
+        code: "ERR_TIMED_OUT",
+        errno: -7,
+        message: "ERR_TIMED_OUT (-7) loading 'https://bb.example.com/'",
+      });
+      await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+      await failed;
+      expect(window.webContents.stopCount).toBe(1);
+      expect(window.webContents.navigateListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps waiting for a slow page once the server has responded", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0];
+    if (!window) throw new Error("Expected a window");
+    let finishLoad = (): void => {};
+    window.loadURL = () =>
+      new Promise((resolve) => {
+        window.webContents.emitNavigate();
+        finishLoad = resolve;
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: RESPONSE_TIMEOUT_MS,
+        url: "https://bb.example.com/",
+      });
+      await vi.advanceTimersByTimeAsync(2 * RESPONSE_TIMEOUT_MS);
+      expect(window.webContents.stopCount).toBe(0);
+      finishLoad();
+      await expect(loading).resolves.toBeUndefined();
+      expect(window.webContents.navigateListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for a silent server when the load has no deadline", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0];
+    if (!window) throw new Error("Expected a window");
+    let finishLoad = (): void => {};
+    window.loadURL = () =>
+      new Promise((resolve) => {
+        finishLoad = resolve;
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: null,
+        url: "http://127.0.0.1:38886/",
+      });
+      await vi.advanceTimersByTimeAsync(10 * RESPONSE_TIMEOUT_MS);
+      expect(window.webContents.stopCount).toBe(0);
+      expect(window.webContents.navigateListeners.size).toBe(0);
+      finishLoad();
+      await expect(loading).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("restores the last closed window on Dock reopen and after quitting without windows", async () => {
     const { factory, createdWindows, userDataPath } =
@@ -564,7 +689,10 @@ describe("desktop window factory", () => {
       stateKey: null,
     });
     factory.zoom(createdWindows[1]!.webContents.id, "in");
-    await factory.loadUrl({ url: "https://two.example" });
+    await factory.loadUrl({
+      responseTimeoutMs: null,
+      url: "https://two.example",
+    });
     expect(
       createdWindows.map((window) => window.webContents.getZoomFactor()),
     ).toEqual([1.5, 1.5]);
@@ -775,5 +903,43 @@ describe("desktop window factory", () => {
     expect(new Set(results.map((result) => result.action))).toEqual(
       new Set(["deny"]),
     );
+  });
+
+  it("opens links that leave the bb server externally instead of in the window", async () => {
+    const openedExternalUrls: string[] = [];
+    const { createdWindows, factory } = await createFactoryHarness({
+      leavesBbServer: ({ currentUrl, targetUrl }) =>
+        !targetUrl.startsWith(currentUrl),
+      openExternalUrl({ url }) {
+        openedExternalUrls.push(url);
+      },
+    });
+    await factory.createWindow({
+      initialUrl: "http://127.0.0.1:38886/",
+      stateKey: null,
+    });
+    const webContents = createdWindows[0]?.webContents;
+    if (!webContents) throw new Error("Expected desktop window");
+    webContents.mainFrame.url = "http://127.0.0.1:38886/";
+
+    const blocked = [
+      "http://127.0.0.1:38886/threads/thr_1",
+      "https://attacker.test/",
+      "file:///System/Applications/Chess.app",
+    ].map((url) => {
+      let prevented = false;
+      for (const listener of webContents.willNavigateListeners) {
+        listener({
+          url,
+          preventDefault() {
+            prevented = true;
+          },
+        });
+      }
+      return prevented;
+    });
+
+    expect(blocked).toEqual([false, true, true]);
+    expect(openedExternalUrls).toEqual(["https://attacker.test/"]);
   });
 });

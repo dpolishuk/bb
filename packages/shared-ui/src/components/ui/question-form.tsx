@@ -20,6 +20,7 @@ import {
   type RefObject,
 } from "react";
 import { Button } from "./button";
+import { ActivityMotion } from "./activity-motion";
 import { Icon } from "./icon";
 import { OverflowFade } from "./overflow-fade";
 import { VoiceInputTextarea } from "./voice-input-textarea";
@@ -128,7 +129,7 @@ function QuestionOptionRow({
           ) : null}
         </span>
       ) : (
-        <span className="min-w-0 flex-1">
+        <span className="min-w-0 flex-1 break-words">
           <span className="block text-xs text-foreground">{label}</span>
           {description ? (
             <span className="mt-0.5 block text-xs leading-snug text-muted-foreground">
@@ -410,6 +411,7 @@ function QuestionInputBlock({
       {state.otherSelected ? (
         <VoiceInputTextarea
           ref={freeTextRef}
+          name={question.id}
           aria-label={freeTextLabel}
           value={state.otherText}
           rows={1}
@@ -700,7 +702,11 @@ export function QuestionForm({
             onClick={handleAdvance}
           >
             {inputDisabled || settledAction === "submit" ? (
-              <Icon name="Spinner" className="size-3 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                iconClassName="size-3"
+              />
             ) : null}
             {isLast
               ? density === "compact"

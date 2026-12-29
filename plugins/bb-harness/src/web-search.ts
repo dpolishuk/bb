@@ -1,8 +1,12 @@
 import type { Credential, Usage } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
-import { experimental_webSearchPresentation as webSearchPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import { webSearchPresentation } from "@get-bb/plugin/provider-bridge";
 import type { AgentTool } from "./tools.js";
+import {
+  ACCOUNT_POOL_PROVIDER,
+  accountPoolBaseUrl,
+} from "./sign-ins/account-pool.js";
 import { toolEndStatus, type ToolPresenter } from "./translate.js";
 
 export const WEB_SEARCH_TOOL_NAME = "web_search";
@@ -14,6 +18,7 @@ const EXA_URL = "https://mcp.exa.ai/mcp?tools=web_search_exa";
 const MAX_RESULTS = 6;
 const MAX_QUERY = 1_000;
 const MAX_PAGES_TEXT = 12_000;
+const CLAUDE_MAX_TOKENS = 8_000;
 export const SEARCH_TIMEOUT_MS = 60_000;
 
 export const CODEX_SEARCH_MODEL = "gpt-6-luna";
@@ -39,6 +44,7 @@ export interface WebSearchArgs {
   fetch?: Send;
   keyless?: boolean;
   timeoutMs?: number;
+  now?: () => Date;
 }
 
 type OAuthCredential = Extract<Credential, { type: "oauth" }>;
@@ -55,7 +61,39 @@ interface Route {
   readonly run: (query: string, signal: AbortSignal) => Promise<Found>;
 }
 
+interface Endpoint {
+  readonly name: string;
+  readonly url: string;
+  readonly account?: string | undefined;
+}
+
+interface Subscription {
+  readonly providerId: string;
+  readonly endpoint: (credential: OAuthCredential) => Endpoint | undefined;
+  readonly route: (
+    send: Send,
+    credential: OAuthCredential,
+    endpoint: Endpoint,
+    instructions: string,
+  ) => Route;
+}
+
+const throughPool =
+  (name: string, path: string) =>
+  (credential: OAuthCredential): Endpoint | undefined => {
+    const baseUrl = accountPoolBaseUrl(credential);
+    return baseUrl === undefined
+      ? undefined
+      : { name: `${name} through Account Pooler`, url: `${baseUrl}${path}` };
+  };
+
 const INSTRUCTIONS = `You are a search step for another assistant. Using the web search results you are given, answer the question with the specific facts found: names, numbers, dates, short quotes. Say when the sources disagree or are old. Do not give advice, do not ask questions, and do not add what the results do not say. If the results do not answer the question, say that plainly.`;
+
+const CUT_OFF = "the answer was cut off before it was complete";
+
+function instructionsOn(now: Date): string {
+  return `${INSTRUCTIONS} Today's date is ${now.toISOString().slice(0, 10)} (UTC).`;
+}
 
 const usageOf = (input: number, output: number, cost: number): Usage => ({
   input,
@@ -125,12 +163,17 @@ interface CodexEvent {
   };
 }
 
-function codexRoute(send: Send, credential: OAuthCredential): Route {
+function codexRoute(
+  send: Send,
+  credential: OAuthCredential,
+  endpoint: Endpoint,
+  instructions: string,
+): Route {
   return {
-    name: "ChatGPT",
+    name: endpoint.name,
     run: async (query, signal) => {
-      const account = codexAccount(credential);
-      const response = await send(CODEX_URL, {
+      const account = endpoint.account;
+      const response = await send(endpoint.url, {
         method: "POST",
         headers: {
           authorization: `Bearer ${credential.access}`,
@@ -141,7 +184,7 @@ function codexRoute(send: Send, credential: OAuthCredential): Route {
         },
         body: JSON.stringify({
           model: CODEX_SEARCH_MODEL,
-          instructions: INSTRUCTIONS,
+          instructions,
           input: [
             { role: "user", content: [{ type: "input_text", text: query }] },
           ],
@@ -176,6 +219,8 @@ function codexRoute(send: Send, credential: OAuthCredential): Route {
         } else if (event.type === "error" || event.type === "response.failed") {
           const error = event.error ?? event.response?.error;
           throw new Error(error?.message ?? "the search failed");
+        } else if (event.type === "response.incomplete") {
+          throw new Error(CUT_OFF);
         } else if (event.type === "response.output_item.done") {
           for (const source of event.item?.action?.sources ?? []) {
             if (source.url !== undefined) {
@@ -214,15 +259,27 @@ interface ClaudeReply {
     text?: string;
     citations?: { url?: string; title?: string }[];
   }[];
+  stop_reason?: string | null;
   usage?: { input_tokens?: number; output_tokens?: number };
   error?: { message?: string };
 }
 
-function claudeRoute(send: Send, credential: OAuthCredential): Route {
+const CLAUDE_CUT_OFF: ReadonlySet<string> = new Set([
+  "max_tokens",
+  "model_context_window_exceeded",
+  "pause_turn",
+]);
+
+function claudeRoute(
+  send: Send,
+  credential: OAuthCredential,
+  endpoint: Endpoint,
+  instructions: string,
+): Route {
   return {
-    name: "Claude",
+    name: endpoint.name,
     run: async (query, signal) => {
-      const response = await send(ANTHROPIC_URL, {
+      const response = await send(endpoint.url, {
         method: "POST",
         headers: {
           authorization: `Bearer ${credential.access}`,
@@ -234,10 +291,10 @@ function claudeRoute(send: Send, credential: OAuthCredential): Route {
         },
         body: JSON.stringify({
           model: CLAUDE_SEARCH_MODEL,
-          max_tokens: 2_000,
+          max_tokens: CLAUDE_MAX_TOKENS,
           system: [
             { type: "text", text: CLAUDE_CODE_IDENTITY },
-            { type: "text", text: INSTRUCTIONS },
+            { type: "text", text: instructions },
           ],
           tools: [
             { type: "web_search_20250305", name: "web_search", max_uses: 3 },
@@ -249,6 +306,9 @@ function claudeRoute(send: Send, credential: OAuthCredential): Route {
       const body = (await response.json().catch(() => ({}))) as ClaudeReply;
       if (!response.ok) {
         await failure(response, body.error?.message);
+      }
+      if (CLAUDE_CUT_OFF.has(body.stop_reason ?? "")) {
+        throw new Error(CUT_OFF);
       }
       let text = "";
       const sources = new Map<string, string>();
@@ -275,6 +335,7 @@ function claudeRoute(send: Send, credential: OAuthCredential): Route {
 
 interface Completion {
   choices?: {
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
       annotations?: {
@@ -287,7 +348,11 @@ interface Completion {
   error?: { message?: string };
 }
 
-function openrouterRoute(send: Send, apiKey: string): Route {
+function openrouterRoute(
+  send: Send,
+  apiKey: string,
+  instructions: string,
+): Route {
   return {
     name: "OpenRouter",
     run: async (query, signal) => {
@@ -303,7 +368,7 @@ function openrouterRoute(send: Send, apiKey: string): Route {
           plugins: [{ id: "web", max_results: MAX_RESULTS }],
           usage: { include: true },
           messages: [
-            { role: "system", content: INSTRUCTIONS },
+            { role: "system", content: instructions },
             { role: "user", content: query },
           ],
         }),
@@ -313,7 +378,11 @@ function openrouterRoute(send: Send, apiKey: string): Route {
       if (!response.ok || body.error !== undefined) {
         await failure(response, body.error?.message ?? "no reason given");
       }
-      const message = body.choices?.[0]?.message;
+      const choice = body.choices?.[0];
+      if (choice?.finish_reason === "length") {
+        throw new Error(CUT_OFF);
+      }
+      const message = choice?.message;
       const sources = new Map<string, string>();
       for (const annotation of message?.annotations ?? []) {
         const url = annotation.url_citation?.url;
@@ -440,6 +509,33 @@ export const WEB_SEARCH_PRESENTER: ToolPresenter = {
   }),
 };
 
+const SUBSCRIPTIONS: readonly Subscription[] = [
+  {
+    providerId: "openai-codex",
+    endpoint: (credential) => ({
+      name: "ChatGPT",
+      url: CODEX_URL,
+      account: codexAccount(credential),
+    }),
+    route: codexRoute,
+  },
+  {
+    providerId: ACCOUNT_POOL_PROVIDER.codex,
+    endpoint: throughPool("ChatGPT", "/responses"),
+    route: codexRoute,
+  },
+  {
+    providerId: "anthropic",
+    endpoint: () => ({ name: "Claude", url: ANTHROPIC_URL }),
+    route: claudeRoute,
+  },
+  {
+    providerId: ACCOUNT_POOL_PROVIDER.claude,
+    endpoint: throughPool("Claude", "/v1/messages"),
+    route: claudeRoute,
+  },
+];
+
 const parameters = obj({
   query: str({ description: "The question to answer from the web" }),
 });
@@ -454,23 +550,24 @@ export function createWebSearchTool(args: WebSearchArgs): AgentTool {
 
   async function routes(signal?: AbortSignal): Promise<Route[]> {
     const found: Route[] = [];
+    const instructions = instructionsOn(args.now?.() ?? new Date());
     const signedIn = (providerId: string) =>
       args.signIn(providerId, signal).catch(() => undefined);
     const subscription = async (providerId: string) => {
       const credential = await signedIn(providerId);
       return credential?.type === "oauth" ? credential : undefined;
     };
-    const codex = await subscription("openai-codex");
-    if (codex !== undefined) {
-      found.push(codexRoute(send, codex));
-    }
-    const claude = await subscription("anthropic");
-    if (claude !== undefined) {
-      found.push(claudeRoute(send, claude));
+    for (const entry of SUBSCRIPTIONS) {
+      const credential = await subscription(entry.providerId);
+      const endpoint =
+        credential === undefined ? undefined : entry.endpoint(credential);
+      if (credential !== undefined && endpoint !== undefined) {
+        found.push(entry.route(send, credential, endpoint, instructions));
+      }
     }
     const openrouter = keyOf(await signedIn("openrouter"));
     if (openrouter !== undefined) {
-      found.push(openrouterRoute(send, openrouter));
+      found.push(openrouterRoute(send, openrouter, instructions));
     }
     if (args.keyless !== false) {
       found.push(exaRoute(send));

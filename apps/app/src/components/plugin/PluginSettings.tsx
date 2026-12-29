@@ -1,3 +1,4 @@
+import { PluginEnabledSwitch } from "@/components/plugin/PluginEnabledSwitch";
 import { ExpandableText } from "@bb/shared-ui/expandable-text";
 import { usePluginEnabledMutation } from "@/components/plugin/usePluginEnabledMutation";
 import { useId, useState, type FocusEvent } from "react";
@@ -15,6 +16,8 @@ import { Input } from "@bb/shared-ui/input";
 import { Textarea } from "@bb/shared-ui/textarea";
 import { Link } from "react-router-dom";
 import { SettingsWithControl } from "@bb/shared-ui/settings-section";
+import { useIsMember } from "@/lib/membership";
+import { usePluginSettingsSections } from "@/hooks/usePluginSettingsSections";
 import { getPluginDetailRoutePath } from "@/lib/route-paths";
 import { Skeleton } from "@bb/shared-ui/skeleton";
 import { Switch } from "@bb/shared-ui/switch";
@@ -27,14 +30,15 @@ import { PluginNameTagSlot } from "@/components/plugin/management/PluginNameTag"
 import { splitPluginDisplayName } from "@bb/domain/plugin-display-name";
 import { applyPluginSettingsView } from "@/hooks/cache-owners/plugin-cache-owner";
 import {
-  updatePluginSettings,
   usePluginList,
-  usePluginSettingsView,
   type PluginListItem,
-  type PluginSettingFieldDescriptor,
 } from "@/hooks/queries/plugin-settings-queries";
+import {
+  updatePluginSettings,
+  usePluginSettingsView,
+  type PluginSettingFieldDescriptor,
+} from "@/hooks/queries/plugin-management-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
-import { usePluginSlotKind } from "@/lib/plugin-slots";
 import { arePluginSettingsAvailable } from "@/lib/plugin-settings-availability";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import { PluginMachineServerAccessNotice } from "@/components/machines/MachineServerAccessNotice";
@@ -50,8 +54,14 @@ const INVALID_NUMBER_DRAFT = Symbol();
 const MULTILINE_TEXTAREA_CLASS =
   "max-h-96 min-h-32 w-full resize-y overflow-y-auto font-mono text-xs field-sizing-content";
 function multilineRows(value: string): number {
-  const lines = value.split("\n").length;
-  return Math.min(MULTILINE_MAX_ROWS, Math.max(MULTILINE_MIN_ROWS, lines + 1));
+  let rows = 2;
+  for (let start = 0; rows < MULTILINE_MAX_ROWS;) {
+    const end = value.indexOf("\n", start);
+    if (end === -1) break;
+    rows += 1;
+    start = end + 1;
+  }
+  return Math.max(MULTILINE_MIN_ROWS, rows);
 }
 
 function isMultilineSetting(descriptor: PluginSettingFieldDescriptor): boolean {
@@ -310,6 +320,8 @@ function AutosavingPluginSetting({
 }: AutosavingPluginSettingProps) {
   const queryClient = useQueryClient();
   const messageId = useId();
+  const savesOnChange =
+    descriptor.type !== "string" && descriptor.type !== "number";
   const initialDraft = initialSettingDraft(descriptor, storedValue);
   const [draftState, setDraftState] = useState({
     value: initialDraft,
@@ -354,7 +366,11 @@ function AutosavingPluginSetting({
     syncedInputs.isPending !== syncInputs.isPending
   ) {
     setSyncedInputs(syncInputs);
-    if (!draftState.hasNewerDraft && !save.isPending && !save.isError) {
+    if (
+      !draftState.hasNewerDraft &&
+      !save.isPending &&
+      (!save.isError || savesOnChange)
+    ) {
       const value =
         save.isSuccess && syncedInputs.initialDraft === initialDraft
           ? initialSettingDraft(descriptor, save.data.values[settingKey])
@@ -366,11 +382,10 @@ function AutosavingPluginSetting({
   function changeDraft(value: string | boolean): void {
     setDraftState({
       value,
-      hasNewerDraft:
-        descriptor.type === "string" || descriptor.type === "number",
+      hasNewerDraft: !savesOnChange,
     });
     if (!save.isPending) save.reset();
-    if (descriptor.type !== "string" && descriptor.type !== "number") {
+    if (savesOnChange) {
       save.mutate(value);
     }
   }
@@ -456,6 +471,7 @@ function AutosavingPluginSetting({
 export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
   const viewQuery = usePluginSettingsView(pluginId, { enabled: true });
   const view = viewQuery.data ?? null;
+  if (viewQuery.isPending) return <PluginSettingsFieldsSkeleton />;
   if (view === null || Object.keys(view.schema).length === 0) return null;
 
   return (
@@ -486,6 +502,16 @@ function PluginSettingsFieldSkeleton() {
   );
 }
 
+function PluginSettingsFieldsSkeleton() {
+  return (
+    <div className="space-y-4" role="status" aria-busy="true">
+      <span className="sr-only">Loading plugin settings…</span>
+      <PluginSettingsFieldSkeleton />
+      <PluginSettingsFieldSkeleton />
+    </div>
+  );
+}
+
 function PluginSettingsPageSkeleton() {
   return (
     <div
@@ -496,6 +522,9 @@ function PluginSettingsPageSkeleton() {
     >
       <span className="sr-only">Loading plugin settings…</span>
       <div aria-hidden>
+        <div className="mb-3 flex h-7 items-center">
+          <Skeleton className="h-3 w-24" />
+        </div>
         <header className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 items-start gap-3">
             <Skeleton className="size-9 shrink-0" />
@@ -606,12 +635,13 @@ function PluginSettingsContent({
   onBackToDetails?: () => void;
 }) {
   const queryClient = useQueryClient();
-  const settingsSections = usePluginSlotKind("settingsSections");
+  const settingsSections = usePluginSettingsSections();
   const { toggle, enabled } = usePluginEnabledMutation(plugin, () =>
     invalidateMachineProviders({ queryClient }),
   );
+  const isMember = useIsMember();
   const hasAvailableSettings =
-    plugin.hasSettings ||
+    (plugin.hasSettings && !isMember) ||
     settingsSections.some((section) => section.pluginId === plugin.id);
   const title = splitPluginDisplayName(plugin.name ?? plugin.id);
   return (
@@ -641,13 +671,16 @@ function PluginSettingsContent({
             ) : null}
           </div>
         </div>
-        <Switch
-          className="mr-[17px] mt-1"
-          checked={enabled}
-          disabled={toggle.isPending}
-          onCheckedChange={(next) => toggle.mutate(next)}
-          aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}`}
-        />
+        {isMember ? null : (
+          <PluginEnabledSwitch
+            className="mr-[17px] mt-1"
+            plugin={plugin}
+            enabled={enabled}
+            pending={toggle.isPending}
+            onChange={(next) => toggle.mutate(next)}
+            label={plugin.id}
+          />
+        )}
       </header>
       <ResourceDetailStack className="mt-6">
         {enabled && plugin.enabled ? (
@@ -664,16 +697,18 @@ function PluginSettingsContent({
 }
 
 export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
-  const settingsSections = usePluginSlotKind("settingsSections");
+  const settingsSections = usePluginSettingsSections();
   const hasSettingsSections = settingsSections.some(
     (section) => section.pluginId === plugin.id,
   );
   const settingsAvailable = arePluginSettingsAvailable(plugin);
-  if (!plugin.hasSettings && !hasSettingsSections) return null;
+  const isMember = useIsMember();
+  const hasSettings = plugin.hasSettings && !isMember;
+  if (!hasSettings && !hasSettingsSections) return null;
 
   return (
     <div className="space-y-6" data-testid={`plugin-detail-${plugin.id}`}>
-      {plugin.hasSettings || !settingsAvailable ? (
+      {hasSettings || !settingsAvailable ? (
         <div className="rounded-lg border border-border bg-card px-4 py-3.5">
           {settingsAvailable ? (
             <PluginSettingsForm key={plugin.id} pluginId={plugin.id} />

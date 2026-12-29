@@ -23,6 +23,7 @@ import {
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { assertProviderAcceptsPromptActions } from "../providers/provider-plan-command.js";
 import { ApiError } from "../../errors.js";
+import { callerOf, requireRole } from "../access/access-check.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import { buildExecutionOptions } from "./thread-commands.js";
 import {
@@ -32,11 +33,18 @@ import {
 } from "./thread-fork-history.js";
 import {
   rememberProjectExecutionDefaultsForCreate,
+  resolveCatalogDefaultModel,
   resolveProjectExecutionDefaultsForCreate,
+  resolveServerPlacedDefaultModel,
+  serverPlacedModelRequiredError,
 } from "./project-execution-defaults.js";
 import { resolvePromptAttachmentReferences } from "../projects/attachments.js";
 import { projectCheckoutPathOnHost } from "../projects/project-workspace.js";
-import { appendPluginMentionContext, countMessageSent } from "./thread-send.js";
+import {
+  appendPluginMentionContext,
+  messageSender,
+  countMessageSent,
+} from "./thread-send.js";
 import {
   attemptDispatch,
   hostIdForEnvironmentIntent,
@@ -77,10 +85,7 @@ import {
   readTitleInput,
 } from "./title-generation.js";
 import type { ThreadProvisionEnvironmentIntent } from "./thread-startup-store.js";
-import {
-  loadServerPlacedProviderModels,
-  resolveSystemProviderModels,
-} from "../system/execution-options.js";
+import { resolveSystemProviderModels } from "../system/execution-options.js";
 import { createGitCheckoutInspector } from "../environments/provider-availability.js";
 import {
   getEnvironmentProvider,
@@ -102,53 +107,6 @@ interface ResolveForkPointArgs {
   providerId: string;
   sourceSeqEnd: number | undefined;
   sourceThread: Thread | null;
-}
-
-interface CatalogDefaultModel {
-  model: string;
-  providerId: string;
-}
-
-interface ResolveCatalogDefaultModelArgs {
-  cwd?: string;
-  defaultModel: string | null;
-  hostId: string | null;
-  providerId: string;
-  providerFallbackCandidates: readonly string[];
-  requestedModel: string | null;
-}
-
-async function loadCatalogDefaultForProvider(
-  deps: ThreadCreateDeps,
-  args: { cwd?: string; hostId: string; providerId: string },
-): Promise<CatalogDefaultModel | ApiError> {
-  const catalog = await resolveSystemProviderModels(deps, {
-    ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-    hostId: args.hostId,
-    providerId: args.providerId,
-  });
-  if (catalog.modelLoadError !== null) {
-    return new ApiError(
-      503,
-      "model_catalog_unavailable",
-      `Unable to load ${args.providerId} models to resolve the default. Try again once the host is connected and the provider is ready.`,
-      {
-        details: catalog.modelLoadError,
-        retryable: true,
-      },
-    );
-  }
-  const defaultModel =
-    catalog.models.find((model) => model.isDefault) ?? catalog.models[0];
-  if (defaultModel === undefined) {
-    return new ApiError(
-      503,
-      "model_catalog_unavailable",
-      `The ${args.providerId} model catalog is empty, so no default model can be resolved.`,
-      true,
-    );
-  }
-  return { model: defaultModel.model, providerId: args.providerId };
 }
 
 interface ResolveSessionOptionDefaultModelArgs {
@@ -204,38 +162,6 @@ async function resolveSessionOptionDefaultModel(
     );
   }
   return replacement.model;
-}
-
-async function resolveCatalogDefaultModel(
-  deps: ThreadCreateDeps,
-  args: ResolveCatalogDefaultModelArgs,
-): Promise<CatalogDefaultModel | null> {
-  if (args.defaultModel !== null || args.requestedModel !== null) {
-    return null;
-  }
-
-  if (args.hostId === null) {
-    throw new ApiError(
-      400,
-      "model_required",
-      "Pick a model: this environment provider has no machine yet to list a default from, and the project has no remembered one.",
-    );
-  }
-
-  const candidates = [args.providerId, ...args.providerFallbackCandidates];
-  let lastError: ApiError | null = null;
-  for (const providerId of candidates) {
-    const result = await loadCatalogDefaultForProvider(deps, {
-      ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-      hostId: args.hostId,
-      providerId,
-    });
-    if (!(result instanceof ApiError)) {
-      return result;
-    }
-    lastError = result;
-  }
-  throw lastError;
 }
 
 function resolveForkPoint(
@@ -358,7 +284,7 @@ function assertProjectWorkspaceCompatibility(
       throw new ApiError(
         400,
         "invalid_request",
-        "Personal project threads must use a personal workspace",
+        "Personal project threads must use a personal folder",
       );
     }
     return;
@@ -368,7 +294,7 @@ function assertProjectWorkspaceCompatibility(
     throw new ApiError(
       400,
       "invalid_request",
-      "Personal workspaces are only supported for the personal project",
+      "Personal folders are only supported for the personal project",
     );
   }
 }
@@ -488,11 +414,7 @@ async function createServerPlacedThread(
     );
   }
   if (args.defaultModel === null) {
-    throw new ApiError(
-      400,
-      "model_required",
-      `Pick a model: provider "${args.providerId}" offers none by default`,
-    );
+    throw serverPlacedModelRequiredError(args.providerId);
   }
   assertProviderAcceptsPromptActions(deps.providerRegistry, {
     input: requestInput.input,
@@ -572,6 +494,7 @@ async function createServerPlacedThread(
       executionDefaults,
       origin: request.origin,
       originPluginId: request.originPluginId ?? null,
+      senderUserId: thread.createdByUserId,
       startedOnBehalfOf: request.startedOnBehalfOf,
       trigger: "user",
     });
@@ -702,6 +625,7 @@ async function createPendingThreadAndAttemptFirstDispatch(
       executionDefaults: executionPlanArgs,
       origin: args.request.origin,
       originPluginId: args.request.originPluginId ?? null,
+      senderUserId: thread.createdByUserId,
       startedOnBehalfOf: args.request.startedOnBehalfOf,
       trigger: "user",
     });
@@ -782,7 +706,10 @@ export async function createThreadFromRequest(
   const pluginMetadata = resolveCreateThreadPluginMetadata(rawRequestInput);
   const requestInput = { ...rawRequestInput };
   requestInput.input = (
-    await appendPluginMentionContext({ input: requestInput.input })
+    await appendPluginMentionContext(
+      { input: requestInput.input },
+      messageSender(requestInput.senderThreadId, requestInput.createdByUserId),
+    )
   ).input;
   assertProjectWorkspaceCompatibility(project, requestInput);
   const originKind = requestInput.originKind ?? null;
@@ -879,17 +806,12 @@ export async function createThreadFromRequest(
     ...requestRest
   } = requestInput;
   if (isServerPlacedProvider(deps, providerId)) {
-    const chosenModel = inheritedDefaultModel ?? requestedModel ?? null;
-    const offered =
-      chosenModel === null
-        ? ((await loadServerPlacedProviderModels(deps, providerId))?.models ??
-          [])
-        : [];
     return createServerPlacedThread(deps, {
-      defaultModel:
-        chosenModel ??
-        (offered.find((model) => model.isDefault) ?? offered[0])?.model ??
-        null,
+      defaultModel: await resolveServerPlacedDefaultModel(deps, {
+        defaultModel: inheritedDefaultModel,
+        providerId,
+        requestedModel,
+      }),
       hierarchyParentThreadId,
       parentThread,
       pluginMetadata,
@@ -970,6 +892,15 @@ export async function createThreadFromRequest(
     sourceThread,
   });
   if (childHostId !== null) {
+    // The project's own choice of machine may be one that isn't shared.
+    if (resolvedEnvironment?.type !== "reuse")
+      requireRole(
+        deps.db,
+        callerOf(deps.db, { kind: "person", userId: request.createdByUserId }),
+        "editor",
+        "host",
+        childHostId,
+      );
     await ensureHostSessionReadyForWork(deps, { hostId: childHostId });
   }
   const modelCatalogCwd =

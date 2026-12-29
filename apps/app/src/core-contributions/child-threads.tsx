@@ -58,7 +58,12 @@ function ChildThreadRow({ thread }: { thread: PluginSidebarThread }) {
 }
 
 function ChildThreadsSection({ threadId }: ExperimentalThreadContextCardProps) {
-  const { threads } = useSidebarThreads();
+  const { threads } = useSidebarThreads({
+    experimental_projectFilter: {
+      projectId: undefined,
+      parentThreadId: threadId,
+    },
+  });
   const children = threads.filter(
     (thread) =>
       thread.parentThreadId === threadId &&

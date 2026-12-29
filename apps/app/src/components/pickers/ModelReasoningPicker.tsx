@@ -21,6 +21,7 @@ import {
   type ProviderPickerOption,
 } from "./model-brand-prefix";
 import { Button } from "@bb/shared-ui/button";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
 import {
@@ -36,6 +37,7 @@ import {
   prefetchSystemExecutionOptions,
   useProviderPreviewExecutionOptions,
 } from "@/hooks/queries/system-queries";
+import { retryAuthRequiredExecutionOptions } from "@/hooks/cache-owners/system-cache-effects";
 import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { formatModelLabel as formatFallbackModelLabel } from "@/hooks/thread-creation-options/selection-state";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
@@ -47,7 +49,11 @@ import {
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@bb/shared-ui/option-display";
 import type { PickerOption } from "@bb/shared-ui/option-picker";
-import type { ModelPickerOption } from "./model-picker-option";
+import {
+  hasMultipleRoutes,
+  routeProviderLabel,
+  type ModelPickerOption,
+} from "./model-picker-option";
 import {
   MODEL_PICKER_MENU_WIDTH_CLASS_NAME,
   splitModelLabelTag,
@@ -257,6 +263,12 @@ export function ModelReasoningPicker({
   const toggleShortcut = commandShortcutsEnabled
     ? registeredToggleShortcut
     : null;
+  const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [previousEffort, setPreviousEffort] = useState<{
+    providerId: string;
+    model: string;
+    value: ReasoningLevel;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const listRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -282,6 +294,7 @@ export function ModelReasoningPicker({
 
   if (trackedSelectedProviderId !== selectedProviderId) {
     setTrackedSelectedProviderId(selectedProviderId);
+    setReasoningOpen(false);
     setHandoffMode(
       open &&
         handoff !== undefined &&
@@ -442,6 +455,20 @@ export function ModelReasoningPicker({
   const activeModelLoadError = isPreviewing
     ? (previewQuery.data?.modelLoadError ?? null)
     : (modelLoadError ?? null);
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (
+      nextOpen &&
+      !open &&
+      activeModelLoadError?.code === "auth_required" &&
+      activeModelLoadError.providerId === activeProviderId
+    ) {
+      retryAuthRequiredExecutionOptions({
+        queryClient,
+        providerId: activeProviderId,
+      });
+    }
+    setOpen(nextOpen);
+  };
   const activeModelIsLoading = isPreviewing
     ? previewQuery.isLoading
     : modelIsLoading;
@@ -469,6 +496,8 @@ export function ModelReasoningPicker({
     (!isShowingModelError || activeModelErrorIsProviderSpecific);
 
   const activeBrandPrefix = activeProvider?.brandPrefix;
+  const showRouteProvider =
+    open && hasMultipleRoutes(activeModelOptions, activeMoreModelOptions);
   const filteredModelOptions = useMemo(() => {
     if (!isSearching) {
       return activeModelOptions;
@@ -478,10 +507,17 @@ export function ModelReasoningPicker({
       query: searchQuery,
       getLabel: (option) =>
         stripModelBrandPrefix(option.label, activeBrandPrefix),
-      getAliases: (option) =>
-        option.routeProviderId
-          ? [option.routeProviderId, option.value]
-          : [option.value],
+      getAliases: (option) => {
+        const aliases = [option.value];
+        if (option.routeProviderId) aliases.push(option.routeProviderId);
+        if (
+          option.routeProviderLabel &&
+          option.routeProviderLabel !== option.routeProviderId
+        ) {
+          aliases.push(option.routeProviderLabel);
+        }
+        return aliases;
+      },
     });
   }, [
     activeBrandPrefix,
@@ -575,6 +611,7 @@ export function ModelReasoningPicker({
     (isPreviewing
       ? hasActiveModelOptions && !activeModelIsLoading
       : hasSelectedModel && !modelIsLoading && !selectedModelLoadFailed);
+  const showingReasoning = reasoningOpen && showReasoningSection;
   const showReasoningPlaceholder =
     reasoningIsLoading &&
     !isPreviewing &&
@@ -584,6 +621,7 @@ export function ModelReasoningPicker({
     !selectedModelLoadFailed;
 
   const resetBrowseState = useCallback(() => {
+    setReasoningOpen(false);
     setHandoffMode(false);
     setHandoffReasoningLevel(null);
     setPreviewProviderId(null);
@@ -689,9 +727,24 @@ export function ModelReasoningPicker({
     handoff?.onExit();
   }, [handoff]);
 
+  const activeModelId = isPreviewing
+    ? (previewSelection?.selectedModel ?? "")
+    : modelValue;
   const handleReasoningSelect = useCallback(
     (level: ReasoningLevel) => {
       if (previewSelectionBlocked) return;
+      if (
+        activeReasoningValue &&
+        activeProvider?.reasoningLevels?.some(
+          (entry) => entry.id === level && entry.icon,
+        )
+      ) {
+        setPreviousEffort({
+          providerId: activeProviderId,
+          model: activeModelId,
+          value: activeReasoningValue,
+        });
+      }
       if (handoffMode) {
         setHandoffReasoningLevel(level);
         if (!isPreviewing) {
@@ -707,6 +760,10 @@ export function ModelReasoningPicker({
       setMoreModelsOpenedBy(null);
     },
     [
+      activeProvider,
+      activeProviderId,
+      activeModelId,
+      activeReasoningValue,
       handoffMode,
       isPreviewing,
       previewSelection,
@@ -755,7 +812,7 @@ export function ModelReasoningPicker({
         ...resolveCommandScope(target),
       });
       if (action === "ignore") return false;
-      setOpen(action === "open");
+      handleOpenChange(action === "open");
       return true;
     },
     50,
@@ -949,8 +1006,13 @@ export function ModelReasoningPicker({
     : selectedModelLoadFailed
       ? selectedModelLoadErrorText
       : triggerModelLabel;
+  const routeLabel =
+    selectedModelOption && !mixed && !selectedModelLoadFailed
+      ? routeProviderLabel(selectedModelOption)
+      : undefined;
   const triggerTitle = [
     `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
+    routeLabel ? ` · ${routeLabel}` : "",
     triggerReasoningLabel ? ` · ${triggerReasoningLabel} reasoning` : "",
     selectedServiceTierOption
       ? ` (${selectedServiceTierOption.label} mode)`
@@ -987,9 +1049,11 @@ export function ModelReasoningPicker({
             {TriggerIcon ? (
               <TriggerIcon className="size-4 shrink-0" />
             ) : (
-              <Icon
-                name="Spinner"
-                className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                className="shrink-0 text-muted-foreground"
+                iconClassName="size-3.5"
                 aria-hidden
               />
             )}
@@ -1075,29 +1139,49 @@ export function ModelReasoningPicker({
         MODEL_SEARCH_MIN_OPTIONS);
 
   return (
-    <Popover open={open} onOpenChange={setOpen} modal={modal}>
+    <Popover open={open} onOpenChange={handleOpenChange} modal={modal}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
       <PopoverContent
         align={align}
-        mobileTitle={handoffMode ? "Handoff to new thread" : "Model"}
+        mobileTitle={
+          showingReasoning
+            ? "Reasoning"
+            : handoffMode
+              ? "Handoff to new thread"
+              : "Model"
+        }
         mobileClassName={cn(
           "h-[min(32rem,80dvh)]",
           handoffMode && HANDOFF_DRAWER_TOP_CLASS_NAME,
         )}
-        onKeyDown={handleReasoningArrowKeyDown}
+        onEscapeKeyDown={(event) => {
+          if (!showingReasoning) return;
+          event.preventDefault();
+          setReasoningOpen(false);
+        }}
+        onKeyDown={(event) => {
+          if (!showingReasoning) {
+            handleReasoningArrowKeyDown(event);
+          } else if (event.key === "ArrowLeft" && !event.defaultPrevented) {
+            event.preventDefault();
+            setReasoningOpen(false);
+          }
+        }}
         onMobileContentAnimationEnd={handleMobileContentAnimationEnd}
         autoFocusRef={showSearchInput ? searchInputRef : undefined}
         className={cn(
           "flex min-h-0 flex-col p-0",
           MODEL_PICKER_MENU_WIDTH_CLASS_NAME,
-          isCompactViewport
-            ? "flex-1 overflow-y-hidden"
-            : "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] overflow-hidden",
+          !isCompactViewport && "model-picker-popover",
+          !isCompactViewport && showReasoningSection && "w-80",
+          isCompactViewport ? "flex-1 overflow-y-hidden" : "overflow-hidden",
         )}
       >
         <ResetBrowseStateOnContentUnmount onReset={resetBrowseState} />
-        {handoffMode ? <HandoffModeHeader onBack={exitHandoffMode} /> : null}
-        {showProviderTabs ? (
+        {!showingReasoning && handoffMode ? (
+          <HandoffModeHeader onBack={exitHandoffMode} />
+        ) : null}
+        {!showingReasoning && showProviderTabs ? (
           <div
             role="group"
             aria-label="Providers"
@@ -1156,7 +1240,7 @@ export function ModelReasoningPicker({
           </div>
         ) : null}
 
-        {showSearchInput ? (
+        {!showingReasoning && showSearchInput ? (
           <ModelSearchInput
             inputRef={searchInputRef}
             query={searchQuery}
@@ -1170,6 +1254,7 @@ export function ModelReasoningPicker({
         ) : null}
 
         <ModelReasoningMenu
+          open={open}
           listRef={listRef}
           providerId={activeProviderId}
           provider={activeProvider}
@@ -1186,6 +1271,7 @@ export function ModelReasoningPicker({
           navRows={navRows}
           highlightedIndex={highlightedIndex}
           isSearching={isSearching}
+          showRouteProvider={showRouteProvider}
           showMoreModels={showMoreModels}
           onToggleMoreModels={toggleShowMoreModels}
           moreModelOptions={filteredMoreModelOptions}
@@ -1195,6 +1281,14 @@ export function ModelReasoningPicker({
           modelValue={mixed ? "" : modelValue}
           selectionBlocked={previewSelectionBlocked}
           onModelSelect={handleModelSelect}
+          previousEffort={
+            previousEffort?.providerId === activeProviderId &&
+            previousEffort.model === activeModelId
+              ? previousEffort.value
+              : undefined
+          }
+          reasoningOpen={showingReasoning}
+          onReasoningOpenChange={setReasoningOpen}
           showReasoningSection={showReasoningSection}
           showReasoningPlaceholder={showReasoningPlaceholder}
           reasoningValue={activeReasoningValue}

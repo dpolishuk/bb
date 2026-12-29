@@ -1,19 +1,23 @@
 import {
-  retryAvailabilityMethod,
-  type RetryAvailability,
-} from "./retry-contract.js";
-import {
+  UsageSources,
   usageMeasurementSchema,
-  usageResourceListSchema,
-  usageListMethod,
-  usageFetchMethod,
-} from "./usage-contract.js";
+} from "bb-plugin-bb--provider-usage/contract";
+import {
+  ProviderRetry,
+  type RetryAvailability,
+} from "bb-plugin-provider-retry/contract";
+import { retryAvailabilityMethod } from "./retry-contract.js";
+import { usageListMethod, usageFetchMethod } from "./usage-contract.js";
 import fs from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  createFakePluginHost,
+  startPlugin,
+} from "@get-bb/plugin/bb-only/testing";
+import { fakeService } from "@get-bb/plugin/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   accountSchema,
@@ -31,12 +35,18 @@ import {
 } from "./contracts.js";
 import { z } from "zod";
 import { PARENT_TOKEN_ENV, PARENT_URL_ENV } from "./parent-pool.js";
+import { pluginRouteMethod, pluginRouteSchema } from "../contract.js";
 import { AccountStore, HubTokenStore } from "./store.js";
 import {
   createAccountPoolPlugin,
   helloResponse,
   type AccountPoolPluginOptions,
 } from "./server.js";
+const testPool =
+  (...options: Parameters<typeof createAccountPoolPlugin>) =>
+  async (bb: ReturnType<typeof createFakePluginHost>["bb"]) => {
+    await startPlugin(createAccountPoolPlugin(...options), { bb });
+  };
 
 type UpstreamHandler = (
   request: IncomingMessage,
@@ -321,7 +331,7 @@ async function createFixture(args: {
   });
   const { claudeLogin, codexLogin, ...pluginOptions } = args.options ?? {};
   const logins: ExistingLogins = { claudeLogin, codexLogin };
-  const plugin = createAccountPoolPlugin({
+  const plugin = testPool({
     usageUrl: "data:application/json,{}",
     ...pluginOptions,
   });
@@ -465,6 +475,163 @@ async function movePoolToOtherAccount(
 const EMPTY_USAGE_URL = "data:application/json,{}";
 const CODEX_USAGE_STUB_URL = "https://usage.example/wham/usage";
 
+describe("Account Pool RPC names", () => {
+  it("still answers account.remove, routing.set, codexLogin.cancel and token.rotate", async () => {
+    const fixture = await createFixture({ upstreamUrl: "http://127.0.0.1:9" });
+    const { callRpc } = fixture.host.harness.behavior;
+    expect(
+      await callRpc("routing.set", { provider: "codex", enabled: false }),
+    ).toEqual({ provider: "codex", enabled: false });
+    expect(await callRpc("status.get", null)).toMatchObject({
+      routing: { codex: false },
+    });
+    expect(
+      await callRpc("codexLogin.cancel", {
+        sessionId: crypto.randomUUID(),
+      }),
+    ).toEqual({ cancelled: false });
+    await expect(
+      callRpc("token.rotate", { machine: "no-such-machine" }),
+    ).rejects.toThrow("no-such-machine");
+    expect(await callRpc("account.remove", { id: fixture.account.id })).toEqual(
+      { removed: true },
+    );
+    expect(await callRpc("account.list", null)).toEqual([]);
+  });
+});
+
+describe("Account Pool plugin routes", () => {
+  async function routeFor(fixture: Fixture, pluginId: string) {
+    return pluginRouteSchema.parse(
+      await fixture.host.harness.behavior.callRpc(
+        pluginRouteMethod,
+        { api: "anthropic-messages" },
+        { experimental_caller: { kind: "plugin", pluginId } },
+      ),
+    );
+  }
+
+  it("gives a plugin the hub's base URL and a token of its own that the hub serves", async () => {
+    const seen: Array<{ url: string | undefined; apiKey: unknown }> = [];
+    const upstream = await startUpstream((request, response) => {
+      seen.push({ url: request.url, apiKey: request.headers["x-api-key"] });
+      response.setHeader("content-type", "application/json");
+      response.end("{}");
+    });
+    cleanups.push(upstream.close);
+    const fixture = await createFixture({
+      upstreamUrl: upstream.url,
+      apiKey: "sk-pooled",
+    });
+    const route = await routeFor(fixture, "bb-harness");
+    if (route.kind !== "routed") throw new Error("The plugin was not routed.");
+    expect(route.baseUrl).toBe(
+      "http://127.0.0.1:38886/api/v1/plugins/account-pool/http",
+    );
+    expect(route.token).not.toBe(fixture.key);
+    expect(await routeFor(fixture, "bb-harness")).toEqual(route);
+    const response = await fixture.host.harness.behavior.fetchHttp(
+      "POST",
+      "/v1/messages",
+      {
+        headers: {
+          "x-bb-account-pool-token": route.token,
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+        },
+        body: "{}",
+      },
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(seen).toEqual([{ url: "/v1/messages", apiKey: "sk-pooled" }]);
+    const status = statusReportSchema.parse(
+      JSON.parse(
+        (await fixture.host.harness.behavior.runCli(["status", "--json"]))
+          .stdout,
+      ),
+    );
+    expect(status.hosts.map((host) => host.hostId)).toContain(
+      "plugin-bb-harness",
+    );
+  });
+
+  it("routes a plugin to the Codex Responses API under the hub's /v1", async () => {
+    const seen: Array<{ url: string | undefined; account: unknown }> = [];
+    const upstream = await startUpstream((request, response) => {
+      seen.push({
+        url: request.url,
+        account: request.headers["chatgpt-account-id"],
+      });
+      response.setHeader("content-type", "application/json");
+      response.end("{}");
+    });
+    cleanups.push(upstream.close);
+    const fixture = await createFixture({
+      upstreamUrl: upstream.url,
+      provider: "codex",
+      source: "oauth",
+      options: {
+        codexUsageUrl: EMPTY_USAGE_URL,
+        codexLogin: async () => ({
+          accessToken: "codex-access",
+          refreshToken: "codex-refresh",
+          idToken: null,
+          accountId: "chatgpt-account",
+          email: "codex@example.com",
+          expiresAt: Date.now() + 60 * 60 * 1_000,
+        }),
+      },
+    });
+    const route = pluginRouteSchema.parse(
+      await fixture.host.harness.behavior.callRpc(
+        pluginRouteMethod,
+        { api: "openai-codex-responses" },
+        { experimental_caller: { kind: "plugin", pluginId: "bb-harness" } },
+      ),
+    );
+    if (route.kind !== "routed") throw new Error("The plugin was not routed.");
+    expect(route.baseUrl).toBe(
+      "http://127.0.0.1:38886/api/v1/plugins/account-pool/http/v1",
+    );
+    const response = await fixture.host.harness.behavior.fetchHttp(
+      "POST",
+      "/v1/responses",
+      {
+        headers: {
+          authorization: `Bearer ${route.token}`,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(seen).toEqual([{ url: "/responses", account: "chatgpt-account" }]);
+  });
+
+  it("refuses a caller that is not a plugin", async () => {
+    const fixture = await createFixture({
+      upstreamUrl: "http://127.0.0.1:9",
+    });
+    await expect(
+      fixture.host.harness.behavior.callRpc(pluginRouteMethod, {
+        api: "anthropic-messages",
+      }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("answers unavailable while routing is off for the provider", async () => {
+    const fixture = await createFixture({
+      upstreamUrl: "http://127.0.0.1:9",
+    });
+    await fixture.host.harness.behavior.runCli(["routing", "claude", "--off"]);
+    expect(await routeFor(fixture, "bb-harness")).toEqual({
+      kind: "unavailable",
+    });
+  });
+});
+
 describe("Account Pool config schema", () => {
   it("fills defaults and rejects invalid URLs and thresholds", () => {
     expect(accountPoolConfigSchema.parse({})).toEqual({
@@ -513,7 +680,7 @@ describe("Account Pool plugin", () => {
       cacheMissDebug: true,
       cacheMissMinTokens: 20_000,
     });
-    const plugin = createAccountPoolPlugin();
+    const plugin = testPool();
     await plugin(host.bb);
     expect(await host.bb.storage.kv.get("config")).toEqual(expected);
     expect(await host.harness.behavior.callRpc("config.get", null)).toEqual(
@@ -534,7 +701,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -784,7 +951,7 @@ describe("Account Pool plugin", () => {
       anthropicUpstreamBaseUrl: upstream.url,
       codexUpstreamBaseUrl: upstream.url,
     });
-    await createAccountPoolPlugin({
+    await testPool({
       codexRefreshUrl: `${upstream.url}/oauth`,
       codexUsageUrl: `${upstream.url}/usage`,
       usageUrl: "data:application/json,{}",
@@ -1043,7 +1210,7 @@ describe("Account Pool plugin", () => {
     await host.bb.storage.kv.set("config", {
       codexUpstreamBaseUrl: "https://example.com",
     });
-    await createAccountPoolPlugin({
+    await testPool({
       fetch: upstreamFetch,
       codexUsageUrl: CODEX_USAGE_STUB_URL,
     })(host.bb);
@@ -1124,7 +1291,7 @@ describe("Account Pool plugin", () => {
     await seededTokens.forHost("host-gone");
     const goneTokenFile = path.join(secretDir, "hub-token-host-gone.json");
     await expect(fs.access(goneTokenFile)).resolves.toBeUndefined();
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -1223,7 +1390,7 @@ describe("Account Pool plugin", () => {
     const legacyFiles = await readFiles(legacyDir);
     expect(Object.keys(legacyFiles)).toHaveLength(4);
 
-    const plugin = createAccountPoolPlugin({
+    const plugin = testPool({
       usageUrl: "data:application/json,{}",
     });
     await plugin(host.bb);
@@ -1320,7 +1487,7 @@ describe("Account Pool plugin", () => {
     await host.bb.storage.kv.set("config", {
       anthropicUpstreamBaseUrl: upstream.url,
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -1347,6 +1514,7 @@ describe("Account Pool plugin", () => {
         hostId: "host-one",
       }),
     ).resolves.toBeNull();
+    await host.harness.behavior.runService("accounts").done;
     expect(host.harness.inspection.needsConfigurationMessages).toEqual([
       "Add and enable a Claude or Codex account with `bb pool account add`.",
     ]);
@@ -1518,7 +1686,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin()(host.bb);
+    await testPool()(host.bb);
     cleanups.push(async () => {
       await host.harness.lifecycle.dispose();
       await fs.rm(dataDir, { recursive: true, force: true });
@@ -1657,7 +1825,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin({
+    await testPool({
       oauthAuthorizeUrl: `${oauth.url}/authorize`,
       oauthTokenUrl: `${oauth.url}/token`,
       oauthProfileUrl: `${oauth.url}/profile`,
@@ -1816,7 +1984,7 @@ describe("Account Pool plugin", () => {
       dataDir,
       sdk: sdkStubs(),
     });
-    await createAccountPoolPlugin({
+    await testPool({
       codexAuthBaseUrl: auth.url,
       codexUsageUrl: EMPTY_USAGE_URL,
       usageUrl: "data:application/json,{}",
@@ -4838,7 +5006,7 @@ describe("Account Pool plugin", () => {
         await send("fallback");
         outage = false;
         host = await host.harness.lifecycle.reload(
-          createAccountPoolPlugin({
+          testPool({
             fetch: upstreamFetch,
             now: () => 1_800_000_000_000,
             usageUrl: EMPTY_USAGE_URL,
@@ -4918,7 +5086,7 @@ describe("Account Pool plugin", () => {
         now += idleMinutes * 60 * 1_000;
         if (reload) {
           host = await host.harness.lifecycle.reload(
-            createAccountPoolPlugin({
+            testPool({
               fetch: upstreamFetch,
               now: () => now,
               usageUrl: EMPTY_USAGE_URL,
@@ -5188,6 +5356,187 @@ describe("Account Pool plugin", () => {
         ).toEqual({ kind: "not-routed" });
       },
     );
+
+    it("returns Codex usage_limit_reached with earliest resets_at only when all usable accounts are quota-exhausted", async () => {
+      const now = 1_800_000_000_000;
+      const fixture = await affinityFixture(
+        "codex",
+        async (_input, init) => {
+          const key = new Headers(init?.headers).get("authorization");
+          const first = key === "Bearer sk-first";
+          return Response.json(
+            { error: { message: "Account usage exhausted." } },
+            {
+              status: 429,
+              headers: {
+                "x-codex-primary-used-percent": "100",
+                "x-codex-primary-window-minutes": "300",
+                "x-codex-primary-reset-after-seconds": first ? "180" : "360",
+              },
+            },
+          );
+        },
+        () => now,
+      );
+      const response = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/responses",
+        {
+          headers: authHeaders(fixture.key),
+          body: JSON.stringify({ model: "gpt-5", input: [] }),
+        },
+      );
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toBe("180");
+      const body = (await response.json()) as {
+        error: Record<string, unknown>;
+      };
+      expect(body.error.type).toBe("usage_limit_reached");
+      expect(body.error.resets_at).toBe(now / 1_000 + 180);
+      expect("code" in body.error).toBe(false);
+    });
+
+    it("omits resets_at on Codex usage_limit_reached when no reset time is known", async () => {
+      const now = 1_800_000_000_000;
+      const fixture = await createFixture({
+        upstreamUrl: "https://upstream.example",
+        provider: "codex",
+        source: "oauth",
+        options: {
+          now: () => now,
+          codexUsageUrl: EMPTY_USAGE_URL,
+          codexLogin: async () => ({
+            accessToken: "sk-only",
+            refreshToken: "refresh",
+            idToken: null,
+            accountId: "codex-unknown-reset",
+            email: null,
+            expiresAt: now + 24 * 60 * 60 * 1_000,
+          }),
+          fetch: async (input) => {
+            if (String(input) === EMPTY_USAGE_URL) return Response.json({});
+            return Response.json(
+              { error: { message: "Account usage exhausted." } },
+              {
+                status: 429,
+                headers: {
+                  "x-codex-primary-used-percent": "100",
+                  "x-codex-primary-window-minutes": "300",
+                },
+              },
+            );
+          },
+        },
+      });
+      const response = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/responses",
+        {
+          headers: authHeaders(fixture.key),
+          body: JSON.stringify({ model: "gpt-5", input: [] }),
+        },
+      );
+      expect(response.status).toBe(429);
+      const body = (await response.json()) as {
+        error: Record<string, unknown>;
+      };
+      expect(body.error.type).toBe("usage_limit_reached");
+      expect("resets_at" in body.error).toBe(false);
+      expect("code" in body.error).toBe(false);
+    });
+
+    it("keeps generic Codex rate_limit_error when an account is only transiently held", async () => {
+      const now = 1_800_000_000_000;
+      const fixture = await affinityFixture(
+        "codex",
+        async (_input, init) => {
+          const key = new Headers(init?.headers).get("authorization");
+          if (key === "Bearer sk-first") {
+            return Response.json(
+              { error: { message: "Account usage exhausted." } },
+              {
+                status: 429,
+                headers: {
+                  "x-codex-primary-used-percent": "100",
+                  "x-codex-primary-window-minutes": "300",
+                  "x-codex-primary-reset-after-seconds": "3600",
+                },
+              },
+            );
+          }
+          return Response.json(
+            { error: { message: "Slow down." } },
+            {
+              status: 429,
+              headers: {
+                "retry-after": "30",
+              },
+            },
+          );
+        },
+        () => now,
+      );
+      const first = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/responses",
+        {
+          headers: authHeaders(fixture.key),
+          body: JSON.stringify({ model: "gpt-5", input: [] }),
+        },
+      );
+      expect(first.status).toBe(429);
+      await first.text();
+
+      const second = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/responses",
+        {
+          headers: authHeaders(fixture.key),
+          body: JSON.stringify({ model: "gpt-5", input: [] }),
+        },
+      );
+      expect(second.status).toBe(429);
+      expect(second.headers.get("retry-after")).toBe("30");
+      const body = (await second.json()) as {
+        error: Record<string, unknown>;
+      };
+      expect(body.error.type).toBe("rate_limit_error");
+      expect(body.error.code).toBe("rate_limit_exceeded");
+    });
+
+    it("keeps Claude rate_limit_error when all Claude accounts are quota-exhausted", async () => {
+      const now = 1_800_000_000_000;
+      const fixture = await affinityFixture(
+        "claude",
+        async () =>
+          Response.json(
+            { error: { message: "Account usage exhausted." } },
+            {
+              status: 429,
+              headers: {
+                "anthropic-ratelimit-unified-5h-status": "rejected",
+                "anthropic-ratelimit-unified-5h-reset": String(
+                  now / 1_000 + 180,
+                ),
+              },
+            },
+          ),
+        () => now,
+      );
+      const response = await fixture.host.harness.behavior.fetchHttp(
+        "POST",
+        "/v1/messages",
+        {
+          headers: authHeaders(fixture.key),
+          body: claudeBody("exhausted-claude"),
+        },
+      );
+      expect(response.status).toBe(429);
+      expect(await response.json()).toMatchObject({
+        type: "error",
+        error: { type: "rate_limit_error" },
+      });
+    });
 
     it.each(["claude", "codex"] as const)(
       "handles %s quota exhaustion and reset with session affinity",
@@ -7599,9 +7948,7 @@ describe("sequential pool recovery", () => {
     });
     spendingBlocked = true;
     expect(await send()).toBe(429);
-    host = await host.harness.lifecycle.reload(
-      createAccountPoolPlugin(options),
-    );
+    host = await host.harness.lifecycle.reload(testPool(options));
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -7838,9 +8185,7 @@ describe("sequential pool recovery", () => {
       return response.status;
     };
     expect(await send()).toBe(200);
-    host = await host.harness.lifecycle.reload(
-      createAccountPoolPlugin(options),
-    );
+    host = await host.harness.lifecycle.reload(testPool(options));
     const service = host.harness.behavior.runService("hub");
     cleanups.push(async () => {
       service.controller.abort();
@@ -8436,7 +8781,7 @@ it("publishes pooled subscription usage without a display plugin and does not in
     },
   });
   const apiKeyAccount = await addApiAccount(fixture, "sk-pay-as-you-go");
-  const inventory = usageResourceListSchema.parse(
+  const inventory = UsageSources.members.list.output.parse(
     await fixture.host.harness.behavior.callRpc(usageListMethod, {}),
   );
   expect(inventory.label).toBe("Account Pooler");
@@ -8473,6 +8818,39 @@ it("publishes pooled subscription usage without a display plugin and does not in
   ).toEqual(expect.arrayContaining([usageListMethod, usageFetchMethod]));
 });
 
+it("answers Provider Usage and Provider Retry when those plugins are on", async () => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), "bb-asked-pool-"));
+  const host = createFakePluginHost({
+    pluginId: "account-pool",
+    dataDir,
+    sdk: sdkStubs(),
+  });
+  const usage = fakeService(UsageSources);
+  const retry = fakeService(ProviderRetry);
+  try {
+    await startPlugin(createAccountPoolPlugin(), {
+      bb: host.bb,
+      services: [usage, retry],
+    });
+    const [list] = usage.listeners("list");
+    await expect(list!({})).resolves.toEqual({
+      label: "Account Pooler",
+      resources: [],
+    });
+    const [read] = usage.listeners("read");
+    await expect(
+      read!({ resourceId: "removed", refresh: false }),
+    ).rejects.toThrow("no longer exists");
+    const [availability] = retry.listeners("availability");
+    await expect(
+      availability!({ threadId: "thread", requestId: "request" }),
+    ).resolves.toEqual({ kind: "not-routed" });
+  } finally {
+    await host.harness.lifecycle.dispose();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 it("publishes an empty shared usage group before any accounts or settings are configured", async () => {
   const dataDir = await mkdtemp(path.join(tmpdir(), "bb-empty-usage-pool-"));
   const host = createFakePluginHost({
@@ -8484,7 +8862,7 @@ it("publishes an empty shared usage group before any accounts or settings are co
     throw new Error("An empty pool must not contact an upstream");
   });
   try {
-    await createAccountPoolPlugin({ fetch })(host.bb);
+    await testPool({ fetch })(host.bb);
     expect(
       host.harness.registrations.experimental_publishedRpcMethods.map(
         (entry) => entry.method,
@@ -8560,7 +8938,7 @@ describe("Account Pool nested proxy", () => {
     if (args.parentMode !== undefined) {
       await host.bb.storage.kv.set("config", { parentMode: args.parentMode });
     }
-    await createAccountPoolPlugin({
+    await testPool({
       usageUrl: "data:application/json,{}",
       availabilityTtlMs: 0,
       env:
@@ -8999,9 +9377,7 @@ it("serializes multi-account usage refreshes per provider on hub startup", async
   await addExistingAccount(fixture, "claude", { label: "third" });
   usageCalls = 0;
   maxInFlight = 0;
-  const host = await fixture.host.harness.lifecycle.reload(
-    createAccountPoolPlugin(options),
-  );
+  const host = await fixture.host.harness.lifecycle.reload(testPool(options));
   const service = host.harness.behavior.runService("hub");
   cleanups.push(async () => {
     service.controller.abort();
@@ -9119,3 +9495,176 @@ it("refreshes usage and drops a stale 5h window while a streaming request is in 
   }
   while (!(await reader.read()).done) {}
 });
+
+it.each(["empty", "malformed", "rate-limited"] as const)(
+  "reports %s usage checks through account refresh without discarding cached usage",
+  async (failure) => {
+    let now = Date.now();
+    let fail = false;
+    let calls = 0;
+    const { host, account } = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      source: "oauth",
+      options: {
+        now: () => now,
+        usageUrl: "https://upstream.example/usage",
+        claudeLogin: async () =>
+          claudeCredentials({ expiresAt: now + 30 * 86_400_000 }),
+        fetch: async (input) => {
+          if (new URL(String(input)).pathname !== "/usage")
+            return Response.json({});
+          calls++;
+          if (fail) {
+            if (failure === "malformed")
+              return Response.json({ seven_day: { utilization: "invalid" } });
+            if (failure === "empty") return Response.json({});
+            return new Response(null, {
+              status: 429,
+              headers: { "retry-after": "300" },
+            });
+          }
+          return Response.json({
+            seven_day: {
+              utilization: 0,
+              resets_at: String(Math.floor(now / 1_000) + 86_400),
+            },
+          });
+        },
+      },
+    });
+    const usage = async (refresh: boolean) =>
+      usageMeasurementSchema.parse(
+        await host.harness.behavior.callRpc(usageFetchMethod, {
+          resourceId: account.id,
+          refresh,
+        }),
+      );
+    const refresh = () =>
+      host.harness.behavior.runCli(["account", "refresh", account.id]);
+    const observedAt = now;
+    expect(account.observedAt).toBe(observedAt);
+    now += 7 * 3_600_000;
+    fail = true;
+    expect(await usage(false)).toMatchObject({
+      observedAt,
+      usage: { status: "ok", windows: [{ usedPercent: 0 }] },
+    });
+    const before = calls;
+    const result = await refresh();
+    expect(calls - before).toBe(failure === "rate-limited" ? 0 : 1);
+    const list = await host.harness.behavior.runCli([
+      "account",
+      "list",
+      "--json",
+    ]);
+    expect(JSON.parse(list.stdout)).toMatchObject({
+      accounts: [{ observedAt, error: null }],
+    });
+    expect.soft(result.exitCode, result.stdout).toBe(1);
+    expect
+      .soft(result.stderr)
+      .toMatch(failure === "rate-limited" ? /rate.limit/i : /check usage/i);
+    expect.soft((await usage(true)).usage.status).toBe("error");
+    fail = false;
+    now += 300_000;
+    expect((await refresh()).exitCode).toBe(0);
+    expect((await usage(false)).observedAt).toBe(now);
+  },
+);
+
+it("keeps the usage result and Retry-After when the optional profile lookup throws", async () => {
+  let now = Date.now();
+  let limited = false;
+  let calls = 0;
+  const { host, account } = await createFixture({
+    upstreamUrl: "https://upstream.example",
+    source: "oauth",
+    options: {
+      now: () => now,
+      usageUrl: "https://upstream.example/usage",
+      oauthProfileUrl: "https://upstream.example/profile",
+      claudeLogin: async () => claudeCredentials({ accountUuid: null }),
+      fetch: async (input) => {
+        if (new URL(String(input)).pathname === "/profile")
+          throw new Error("Profile timeout");
+        calls++;
+        return limited
+          ? new Response(null, {
+              status: 429,
+              headers: { "retry-after": "600" },
+            })
+          : Response.json({ seven_day: { utilization: 21 } });
+      },
+    },
+  });
+  const refresh = () =>
+    host.harness.behavior.runCli(["account", "refresh", account.id, "--json"]);
+  now += 1_000;
+  const success = await refresh();
+  expect.soft(success.exitCode).toBe(0);
+  expect.soft(JSON.parse(success.stdout)).toMatchObject({
+    ok: true,
+    account: { observedAt: now, limitWindows: [{ utilization: 0.21 }] },
+  });
+
+  limited = true;
+  expect.soft((await refresh()).stderr).toMatch(/rate.limit/i);
+  const before = calls;
+  now += 599_999;
+  expect.soft((await refresh()).stderr).toMatch(/rate.limit/i);
+  expect.soft(calls).toBe(before);
+  now++;
+  limited = false;
+  expect((await refresh()).exitCode).toBe(0);
+  expect(calls).toBe(before + 1);
+});
+
+it.each([true, false])(
+  "reports the CLI's own refresh (success: %s) when another check finishes during status collection",
+  async (success) => {
+    let valid = true;
+    const { host, account } = await createFixture({
+      upstreamUrl: "https://upstream.example",
+      source: "oauth",
+      options: {
+        usageUrl: "https://upstream.example/usage",
+        fetch: async () =>
+          Response.json(valid ? { seven_day: { utilization: 67 } } : {}),
+      },
+    });
+    const collecting = deferred();
+    const resume = deferred();
+    host.harness.sdk.stub("hosts.list", async () => {
+      collecting.resolve();
+      await resume.promise;
+      return sdkStubs().hosts.list();
+    });
+    valid = success;
+    const first = host.harness.behavior.runCli([
+      "account",
+      "refresh",
+      account.id,
+      "--json",
+    ]);
+    await collecting.promise;
+    try {
+      valid = !success;
+      const second = usageMeasurementSchema.parse(
+        await host.harness.behavior.callRpc(usageFetchMethod, {
+          resourceId: account.id,
+          refresh: true,
+        }),
+      );
+      expect(second.usage.status).toBe(success ? "error" : "ok");
+    } finally {
+      resume.resolve();
+    }
+    const result = await first;
+    expect(result.exitCode).toBe(success ? 0 : 1);
+    expect(JSON.parse(result.stdout)).toMatchObject(
+      success
+        ? { ok: true }
+        : { ok: false, error: { code: "usage_refresh_failed" } },
+    );
+  },
+);

@@ -1,6 +1,7 @@
 import {
   forwardRef,
   useCallback,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
@@ -8,6 +9,7 @@ import {
   type RefObject,
 } from "react";
 import { Icon } from "@bb/shared-ui/icon";
+import { useLatestRef } from "@bb/shared-ui/hooks/use-latest-ref";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import {
@@ -58,16 +60,29 @@ function MessageActionIcon({
 interface MessageActionBarProps {
   timestamp: number;
   alignment: "start" | "end";
+  underBubble?: boolean;
   mobileActionDisplay: "inline" | "overflow";
   actions: MessageActions;
   metadata?: ReactNode;
 }
 
-const DESKTOP_ACTION_WIDTH_PX = 20;
-const TOUCH_ACTION_WIDTH_PX = 28;
-const ACTION_ROW_GAP_PX = 8;
-const OVERFLOW_TRIGGER_GAP_PX = 4;
-const OVERFLOW_TRIGGER_TIGHTEN_CLASS = "-ml-1";
+interface MessageActionRowMetrics {
+  actionWidth: number;
+  actionGap: number;
+  overflowTriggerGap: number;
+}
+
+export const DESKTOP_MESSAGE_ACTION_ROW_METRICS: MessageActionRowMetrics = {
+  actionWidth: 20,
+  actionGap: 8,
+  overflowTriggerGap: 4,
+};
+export const TOUCH_MESSAGE_ACTION_ROW_METRICS: MessageActionRowMetrics = {
+  actionWidth: 28,
+  actionGap: 12,
+  overflowTriggerGap: 12,
+};
+const OVERFLOW_TRIGGER_TIGHTEN_CLASS = "-ml-1 max-md:pointer-coarse:-ml-1.5";
 
 interface MessageActionRowLayout {
   inlineCount: number;
@@ -77,11 +92,11 @@ interface MessageActionRowLayout {
 export function computeMessageActionRowLayout({
   actionCount,
   availableWidth,
-  actionWidth,
+  metrics: { actionWidth, actionGap, overflowTriggerGap },
 }: {
   actionCount: number;
   availableWidth: number | undefined;
-  actionWidth: number;
+  metrics: MessageActionRowMetrics;
 }): MessageActionRowLayout {
   if (actionCount <= 0) {
     return { inlineCount: 0, overflowCount: 0 };
@@ -94,11 +109,8 @@ export function computeMessageActionRowLayout({
     Math.min(
       actionCount,
       Math.floor(
-        (availableWidth -
-          actionWidth -
-          OVERFLOW_TRIGGER_GAP_PX +
-          ACTION_ROW_GAP_PX) /
-          (actionWidth + ACTION_ROW_GAP_PX),
+        (availableWidth - actionWidth - overflowTriggerGap + actionGap) /
+          (actionWidth + actionGap),
       ),
     ),
   );
@@ -108,11 +120,11 @@ export function computeMessageActionRowLayout({
 function useMessageActionRowFit({
   enabled,
   actionCount,
-  actionWidth,
+  metrics,
 }: {
   enabled: boolean;
   actionCount: number;
-  actionWidth: number;
+  metrics: MessageActionRowMetrics;
 }): {
   slotRef: (node: HTMLElement | null) => void;
   rowRef: RefObject<HTMLDivElement | null>;
@@ -145,7 +157,7 @@ function useMessageActionRowFit({
           const nextInlineCount = computeMessageActionRowLayout({
             actionCount,
             availableWidth,
-            actionWidth,
+            metrics,
           }).inlineCount;
           if (nextInlineCount === inlineCount) return;
           inlineCount = nextInlineCount;
@@ -153,7 +165,7 @@ function useMessageActionRowFit({
         },
       });
     },
-    [enabled, actionCount, actionWidth],
+    [enabled, actionCount, metrics],
   );
   return {
     slotRef,
@@ -172,14 +184,15 @@ export const ACTION_ROW_METADATA_CLASS = cn(
   HOVER_REVEAL_CLASS,
 );
 const MOBILE_INLINE_ACTION_CLASS =
-  "max-md:pointer-coarse:size-7 max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
+  "max-md:pointer-coarse:-m-1.5 max-md:pointer-coarse:size-10 max-md:pointer-coarse:rounded-md max-md:pointer-coarse:active:bg-state-hover max-md:pointer-coarse:active:text-foreground max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
 const MOBILE_OVERFLOW_ACTION_CLASS = "max-md:pointer-coarse:hidden";
 const ACTION_TOOLTIP_SIDE = "bottom";
 const MENU_CONTENT_WIDTH_CLASS = "max-w-[min(16rem,calc(100vw-1rem))]";
 
 const ACTION_ROW_POSITION_CLASS =
   "absolute top-0 flex w-max items-center gap-2 data-[menu-open]:[&_button]:opacity-100 data-[menu-open]:[&_[data-message-action-metadata]]:opacity-100";
-const ACTION_ROW_CLASS = "flex max-w-full items-center gap-2 overflow-hidden";
+const ACTION_ROW_CLASS =
+  "flex max-w-full items-center gap-2 overflow-hidden max-md:pointer-coarse:-m-1.5 max-md:pointer-coarse:gap-3 max-md:pointer-coarse:p-1.5";
 
 export const BUBBLE_ALIGN_INSET_CLASS =
   "pr-[13px] max-md:pointer-coarse:pr-[11px]";
@@ -289,14 +302,49 @@ function MessageTimestampFooter({ timestamp }: { timestamp: number }) {
   );
 }
 
+function useActionButtons(actions: readonly ThreadTimelineMessageAction[]) {
+  const latest = useLatestRef(actions);
+  const makeButtons = () =>
+    actions.map<ThreadTimelineMessageAction>(({ key, ...action }) => ({
+      ...action,
+      key,
+      run: async (from, confirm) => {
+        await latest.current
+          .find((item) => item.key === key)
+          ?.run(from, confirm);
+      },
+    }));
+  const [buttons, setButtons] = useState(makeButtons);
+  if (
+    buttons.length === actions.length &&
+    buttons.every((button, index) => {
+      const action = actions[index];
+      return (
+        button.key === action.key &&
+        button.pluginId === action.pluginId &&
+        button.icon === action.icon &&
+        button.label === action.label &&
+        button.placement === action.placement &&
+        button.disabled === action.disabled
+      );
+    })
+  ) {
+    return buttons;
+  }
+  const next = makeButtons();
+  setButtons(next);
+  return next;
+}
+
 export function MessageActionBar({
   timestamp,
   alignment,
+  underBubble = false,
   mobileActionDisplay,
   actions: source,
   metadata,
 }: MessageActionBarProps) {
-  const actions = useMessageActions(source);
+  const actions = useActionButtons(useMessageActions(source));
   const isCompactViewport = useIsCompactViewport();
   const isPointerCoarse = usePointerCoarse();
   const [collisionBoundary, setCollisionBoundary] = useState<
@@ -308,8 +356,9 @@ export function MessageActionBar({
     mobileActionDisplay === "inline"
       ? MOBILE_INLINE_ACTION_CLASS
       : MOBILE_OVERFLOW_ACTION_CLASS;
-  const inlineCandidates = actions.filter(
-    (action) => action.placement === "inline",
+  const inlineCandidates = useMemo(
+    () => actions.filter((action) => action.placement === "inline"),
+    [actions],
   );
   const usesOverflowOnly = isCompactTouch && mobileActionDisplay === "overflow";
   const {
@@ -319,22 +368,48 @@ export function MessageActionBar({
   } = useMessageActionRowFit({
     enabled: !usesOverflowOnly,
     actionCount: inlineCandidates.length,
-    actionWidth: isCompactTouch
-      ? TOUCH_ACTION_WIDTH_PX
-      : DESKTOP_ACTION_WIDTH_PX,
+    metrics: isCompactTouch
+      ? TOUCH_MESSAGE_ACTION_ROW_METRICS
+      : DESKTOP_MESSAGE_ACTION_ROW_METRICS,
   });
   const slotRef = (node: HTMLDivElement | null) => {
     measureSlotRef(node);
     setCollisionBoundary(findMessageActionTooltipCollisionBoundary(node));
   };
   const inlineCount = usesOverflowOnly ? 0 : fittedInlineCount;
-  const overflowedInline = inlineCandidates.slice(
-    isCompactViewport ? 0 : inlineCount,
+  const menuActions = useMemo(() => {
+    const overflowedInline = inlineCandidates.slice(
+      isCompactViewport ? 0 : inlineCount,
+    );
+    return actions.flatMap((action) => {
+      if (action.placement === "menu") return [action];
+      return action === inlineCandidates[0] ? overflowedInline : [];
+    });
+  }, [actions, inlineCandidates, inlineCount, isCompactViewport]);
+  const inlineActions = useMemo(
+    () =>
+      isCompactTouch ? (
+        <MobileInlineActions actions={inlineCandidates.slice(0, inlineCount)} />
+      ) : (
+        inlineCandidates
+          .slice(0, inlineCount)
+          .map((action) => (
+            <DesktopMessageAction
+              key={action.key}
+              action={action}
+              className={cn(HOVER_REVEAL_CLASS, mobileDirectActionClass)}
+              collisionBoundary={collisionBoundary}
+            />
+          ))
+      ),
+    [
+      collisionBoundary,
+      inlineCandidates,
+      inlineCount,
+      isCompactTouch,
+      mobileDirectActionClass,
+    ],
   );
-  const menuActions = actions.flatMap((action) => {
-    if (action.placement === "menu") return [action];
-    return action === inlineCandidates[0] ? overflowedInline : [];
-  });
 
   const rowPositionClass = cn(
     ACTION_ROW_POSITION_CLASS,
@@ -344,6 +419,7 @@ export function MessageActionBar({
   );
   const slotClass = cn(
     "relative w-full",
+    alignment === "start" && underBubble && "left-2",
     alignment === "end" && BUBBLE_ALIGN_INSET_CLASS,
   );
 
@@ -359,22 +435,7 @@ export function MessageActionBar({
         >
           {alignment === "end" ? metadata : null}
           <div ref={rowRef} className={ACTION_ROW_CLASS}>
-            {isCompactTouch ? (
-              <MobileInlineActions
-                actions={inlineCandidates.slice(0, inlineCount)}
-              />
-            ) : (
-              inlineCandidates
-                .slice(0, inlineCount)
-                .map((action) => (
-                  <DesktopMessageAction
-                    key={action.key}
-                    action={action}
-                    className={cn(HOVER_REVEAL_CLASS, mobileDirectActionClass)}
-                    collisionBoundary={collisionBoundary}
-                  />
-                ))
-            )}
+            {inlineActions}
             <DropdownMenu modal={false} onOpenChange={setIsMenuOpen}>
               <DropdownMenuTrigger asChild>
                 <button

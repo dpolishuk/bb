@@ -1,4 +1,8 @@
-export { afterCommit, createConnection } from "./connection.js";
+export {
+  afterCommit,
+  createConnection,
+  rootConnectionOf,
+} from "./connection.js";
 export type {
   DbConnection,
   DbQueryConnection,
@@ -22,11 +26,13 @@ export type {
 } from "./wal-checkpointer.js";
 
 export * from "./schema.js";
+export type { ThreadTurnRequestMessage } from "./thread-turn-request-message.js";
 export {
   createAccessCredentialId,
   createQueuedThreadMessageId,
   createEventId,
   createHostId,
+  createTerminalSessionId,
   createThreadProvisioningId,
 } from "./ids.js";
 
@@ -40,6 +46,7 @@ export type { MigrationWarningLogger } from "./migrate.js";
 export { deriveStoredEventItemFields } from "./stored-event-item-fields.js";
 export {
   COMPLETED_EVENT_OUTPUT_RETENTION_MS,
+  MAX_INLINE_OUTPUT_CHARS,
   RETAINED_EVENT_OUTPUT_TARGETS,
 } from "./retained-event-output.js";
 export { noopNotifier } from "./notifier.js";

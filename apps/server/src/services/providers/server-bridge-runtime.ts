@@ -13,9 +13,11 @@ import {
   getThreadEventScopeTurnId,
   normalizeProviderThreadNameEvent,
   threadEventSchema,
+  threadSessionOptionSchema,
   type AvailableModel,
   type ClientTurnRequestId,
   type DynamicTool,
+  type DynamicToolNamespace,
   type InstructionMode,
   type PendingInteractionResolution,
   type PromptInput,
@@ -24,6 +26,7 @@ import {
   type ToolCallResponse,
 } from "@bb/domain";
 import {
+  THREAD_EVENT_GRAMMAR_RULES,
   ThreadEventGrammar,
   threadDeltaSchema,
   type BridgeExecutionOptions,
@@ -33,6 +36,7 @@ import { createDeltaAssembler } from "@bb/provider-bridge-protocol/assembler";
 import type {
   experimental_PluginServerBridge as PluginServerBridge,
   experimental_PluginServerBridgeAttachmentRequest as PluginServerBridgeAttachmentRequest,
+  experimental_PluginServerBridgeAttachmentWriteRequest as PluginServerBridgeAttachmentWriteRequest,
   experimental_PluginServerBridgeFactory as PluginServerBridgeFactory,
   experimental_PluginServerBridgeInteractionRequest as PluginServerBridgeInteractionRequest,
   experimental_PluginServerBridgeToolCallRequest as PluginServerBridgeToolCallRequest,
@@ -40,7 +44,11 @@ import type {
 import { z } from "zod";
 import { ingestThreadEvents } from "../../internal/events.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
-import { readAttachmentRange } from "../projects/attachments.js";
+import {
+  readAttachmentRange,
+  storeThreadAttachment,
+} from "../projects/attachments.js";
+import { listOpenThreadBackgroundTasks } from "../threads/background-task-reconciliation.js";
 import {
   runThreadPluginToolCall,
   unsupportedToolCallResponse,
@@ -55,6 +63,7 @@ export const SERVER_PLACEMENT_HOST_ID = "bb-server";
 
 interface ServerBridgeSessionArgs {
   dynamicTools: DynamicTool[];
+  dynamicToolNamespaces: DynamicToolNamespace[];
   instructionMode: InstructionMode;
   instructions: string;
   options: RuntimeThreadExecutionOptions;
@@ -79,13 +88,21 @@ export interface ServerBridgeRuntime {
   readonly steerable: boolean;
   dispose(): Promise<void>;
   hasSession(threadId: string): boolean;
-  listModels(): Promise<AvailableModel[] | null>;
+  listModels(): Promise<{
+    models: AvailableModel[];
+    selectedOnlyModels: AvailableModel[];
+  } | null>;
   recoverThreads(threadIds: readonly string[]): Promise<Set<string>>;
   resolveInteraction(args: {
     providerRequestId: string;
     resolution: PendingInteractionResolution;
   }): boolean;
   steerTurn(args: ServerBridgeSteerArgs): Promise<void>;
+  /** Null when the provider cannot stop a single background script. */
+  stopBackgroundScript(args: {
+    jobId: string;
+    threadId: string;
+  }): Promise<{ stopped: boolean } | null>;
   stopThread(args: {
     threadId: string;
   }): Promise<{ providerCheckpointId: string | null }>;
@@ -111,6 +128,7 @@ interface PendingInteractionWaiter {
 }
 
 const threadDeltasSchema = z.array(threadDeltaSchema);
+const sessionOptionsSchema = z.array(threadSessionOptionSchema).max(64);
 
 function toBridgeOptions(
   options: RuntimeThreadExecutionOptions,
@@ -167,6 +185,15 @@ export function createServerBridgeRuntime(
     return restored;
   }
 
+  function isStoredOpenBackgroundTask(
+    threadId: string,
+    itemId: string,
+  ): boolean {
+    return listOpenThreadBackgroundTasks(deps.db, { threadId }).some(
+      (item) => item.id === itemId,
+    );
+  }
+
   function stamp(
     event: ThreadEvent,
     threadId: string,
@@ -183,6 +210,10 @@ export function createServerBridgeRuntime(
       const turnId = getThreadEventScopeTurnId(event.scope);
       if (turnId !== undefined) {
         activeTurnIds.set(event.threadId, turnId);
+        const session = sessions.get(event.threadId);
+        if (session !== undefined) {
+          session.attached = true;
+        }
       }
       return;
     }
@@ -225,7 +256,18 @@ export function createServerBridgeRuntime(
       if (stamped === null) {
         continue;
       }
-      const verdict = grammar.observe(stamped);
+      let verdict = grammar.observe(stamped);
+      if (
+        verdict.kind === "violation" &&
+        verdict.rule === THREAD_EVENT_GRAMMAR_RULES.itemOpensBeforeDelta &&
+        stamped.type === "item/backgroundTask/progress" &&
+        isStoredOpenBackgroundTask(threadId, stamped.item.id)
+      ) {
+        // A background task outlives its turn, a stop of its thread and a
+        // restart of the server, all of which empty the grammar's memory.
+        grammar.adoptOpenItem(threadId, stamped.item.id);
+        verdict = grammar.observe(stamped);
+      }
       if (verdict.kind === "violation") {
         args.reportProblem(
           `dropped ${stamped.type} in thread ${threadId} (${verdict.rule}): ${verdict.reason}`,
@@ -404,13 +446,31 @@ export function createServerBridgeRuntime(
     }
   }
 
-  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
-    const thread = getThread(deps.db, request.threadId);
+  function ownThread(threadId: string) {
+    const thread = getThread(deps.db, threadId);
     if (thread === null || thread.providerId !== providerId) {
       throw new Error(
-        `Thread ${request.threadId} is not a thread of provider "${providerId}"`,
+        `Thread ${threadId} is not a thread of provider "${providerId}"`,
       );
     }
+    return thread;
+  }
+
+  async function writeAttachment(
+    request: PluginServerBridgeAttachmentWriteRequest,
+  ) {
+    const thread = ownThread(request.threadId);
+    return storeThreadAttachment(deps.db, deps.config.dataDir, {
+      projectId: thread.projectId,
+      threadId: thread.id,
+      name: request.name,
+      mimeType: request.mimeType,
+      bytes: request.bytes,
+    });
+  }
+
+  async function readAttachment(request: PluginServerBridgeAttachmentRequest) {
+    const thread = ownThread(request.threadId);
     return readAttachmentRange(
       deps.db,
       deps.config.dataDir,
@@ -444,6 +504,7 @@ export function createServerBridgeRuntime(
     requestInteraction,
     callTool,
     readAttachment,
+    writeAttachment,
     modelsChanged(): void {
       if (!disposed) {
         deps.hub.notifySystem(["provider-registrations-changed"]);
@@ -518,11 +579,27 @@ export function createServerBridgeRuntime(
         return null;
       }
       const listed = await bridge.listModels();
-      const models = projectDeclaredModels(listed.models);
+      const projectList = (entries: typeof listed.models): AvailableModel[] =>
+        projectDeclaredModels(entries).map((model, index) => {
+          const offered = entries[index]?.sessionOptions;
+          if (offered === undefined) {
+            return model;
+          }
+          const parsed = sessionOptionsSchema.safeParse(offered);
+          if (!parsed.success) {
+            args.reportProblem(
+              `dropped the malformed session options of model "${model.id}": ${parsed.error.message}`,
+            );
+            return model;
+          }
+          return { ...model, sessionOptions: parsed.data };
+        });
+      const models = projectList(listed.models);
+      const selectedOnlyModels = projectList(listed.selectedOnlyModels ?? []);
       if (models.length > 0 && !models.some((model) => model.isDefault)) {
         models[0] = { ...models[0]!, isDefault: true };
       }
-      return models;
+      return { models, selectedOnlyModels };
     },
 
     async recoverThreads(threadIds) {
@@ -590,12 +667,17 @@ export function createServerBridgeRuntime(
     async submitTurn(turn) {
       const options = toBridgeOptions(turn.options, turn.instructions);
       let session = sessions.get(turn.threadId);
-      if (session === undefined || !session.attached) {
+      if (
+        session === undefined ||
+        !session.attached ||
+        session.providerThreadId !== turn.providerThreadId
+      ) {
         resetAssembly(turn.threadId);
         const construction = {
           threadId: turn.threadId,
           options,
           dynamicTools: turn.dynamicTools,
+          dynamicToolNamespaces: turn.dynamicToolNamespaces,
           instructionMode: turn.instructionMode,
         };
         const identity =
@@ -622,6 +704,7 @@ export function createServerBridgeRuntime(
         clientRequestId: turn.clientRequestId,
         options,
         dynamicTools: turn.dynamicTools,
+        dynamicToolNamespaces: turn.dynamicToolNamespaces,
       });
       return { providerThreadId: session.providerThreadId };
     },
@@ -639,6 +722,7 @@ export function createServerBridgeRuntime(
         input: steer.input,
         clientRequestId: steer.clientRequestId,
         dynamicTools: steer.dynamicTools,
+        dynamicToolNamespaces: steer.dynamicToolNamespaces,
         options: toBridgeOptions(steer.options, steer.instructions),
         expectedTurnId: steer.expectedTurnId,
       });
@@ -665,6 +749,18 @@ export function createServerBridgeRuntime(
       activeTurnIds.delete(threadId);
       await intake;
       return { providerCheckpointId: result.providerCheckpointId ?? null };
+    },
+
+    async stopBackgroundScript({ jobId, threadId }) {
+      if (bridge.experimental_backgroundScriptStop === undefined) {
+        return null;
+      }
+      const result = await bridge.experimental_backgroundScriptStop({
+        threadId,
+        jobId,
+      });
+      await intake;
+      return { stopped: result.stopped };
     },
 
     resolveInteraction({ providerRequestId, resolution }) {

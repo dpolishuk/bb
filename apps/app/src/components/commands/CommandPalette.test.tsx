@@ -130,6 +130,13 @@ const modeState = vi.hoisted(() => ({
   searchLoading: false,
   searchError: false,
 }));
+const startThreadOpenReads = vi.hoisted(() => vi.fn());
+
+vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/queries/thread-queries")>()),
+  startThreadOpenReads,
+}));
+
 const routeNavigateMock = vi.hoisted(() => vi.fn());
 const openThreadInSplitMock = vi.hoisted(() => vi.fn());
 
@@ -281,9 +288,11 @@ function setSearchResponse(response: ThreadSearchResponse) {
   });
 }
 
-vi.mock("@/hooks/queries/thread-queries", async (importOriginal) => {
+vi.mock("@/hooks/queries/thread-search-queries", async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import("@/hooks/queries/thread-queries")>();
+    await importOriginal<
+      typeof import("@/hooks/queries/thread-search-queries")
+    >();
   return {
     ...actual,
     useThreadSearch: ({ query }: { query: string }) => ({
@@ -467,6 +476,7 @@ afterEach(() => {
   modeState.recentError = false;
   modeState.searchLoading = false;
   modeState.searchError = false;
+  startThreadOpenReads.mockReset();
   routeNavigateMock.mockReset();
   openThreadInSplitMock.mockReset();
   window.localStorage.clear();
@@ -481,6 +491,32 @@ describe("CommandPalette", () => {
     },
     focusedPaneId: "origin",
   };
+
+  it.each([false, true])(
+    "starts reads only on a committed desktop selection, before closing (compact: %s)",
+    async (compact) => {
+      modeState.activeRecents = [
+        makeThread("first"),
+        makeThread("second", { updatedAt: 1 }),
+      ];
+      renderPalette({ compact });
+      await openThreadSearch();
+      await screen.findByRole("option", { name: /Title first/ });
+      fireEvent.keyDown(searchField(), { key: "ArrowDown" });
+      expect(startThreadOpenReads).not.toHaveBeenCalled();
+      fireEvent.keyDown(searchField(), { key: "Enter" });
+      if (compact) {
+        expect(startThreadOpenReads).not.toHaveBeenCalled();
+      } else {
+        expect(routeNavigateMock).not.toHaveBeenCalled();
+        expect(startThreadOpenReads).toHaveBeenCalledExactlyOnceWith(
+          expect.any(QueryClient),
+          "second",
+        );
+      }
+      await waitFor(() => expect(routeNavigateMock).toHaveBeenCalledOnce());
+    },
+  );
 
   it.each(["click", "Control", "Meta"])(
     "opens only the selected result in a split with %s",
@@ -879,7 +915,7 @@ describe("CommandPalette", () => {
 
     const actionRows = within(bucketGroup("Actions")).getAllByRole("option");
     expect(actionRows[0]?.textContent).not.toContain("Window and layout");
-    expect(actionRows[1]?.textContent).not.toContain("Workspace");
+    expect(actionRows[1]?.textContent).not.toContain("Files and terminal");
     expect(actionRows[2]?.textContent).not.toContain("Composer and models");
     expect(actionRows[3]?.textContent).toContain("Browser");
     for (const row of [...threadRows, ...actionRows]) {
@@ -1910,15 +1946,17 @@ describe("CommandPalette", () => {
         expect(separator?.getAttribute("aria-hidden")).toBe("true");
         expect(separator?.nextElementSibling).toBe(status);
         expectClasses(status, "size-3.5", "shrink-0", "cursor-default");
-        expectClasses(
-          status.querySelector(`[data-icon="${icon}"]`),
-          "size-3.5",
-        );
+        const glyphRoot = status.querySelector("[data-icon-root]");
+        expect(
+          glyphRoot?.closest(`[data-icon="${icon}"]`) ??
+            glyphRoot?.querySelector(`[data-icon="${icon}"]`),
+        ).toBeTruthy();
+        expectClasses(glyphRoot, "size-3.5");
         expect(status.hasAttribute("tabindex")).toBe(false);
         expect(status.closest('button, [role="button"]')).toBeNull();
         expect(
           status
-            .querySelector(".animate-shine-icon")
+            .querySelector('[data-motion="shine"]')
             ?.closest('[aria-hidden="true"]') ?? null,
         ).toBeNull();
         const projectIcon = metadata?.querySelector('[data-icon="Folder"]');
@@ -1970,6 +2008,65 @@ describe("CommandPalette", () => {
     ).toBeNull();
     act(() => resetPluginThreadRowStatusesForTest());
     expect(within(row).queryByRole("img")).toBeNull();
+  });
+
+  it("reveals the whole matched phrase when only its first word fits", async () => {
+    const text =
+      "Can you review the article on exporting dashboard data to a spreadsheet?";
+    const start = text.indexOf("dashboard");
+    modeState.searchResponse = {
+      active: {
+        total: 1,
+        totalCapped: false,
+        results: [
+          {
+            thread: makeThread("help"),
+            matches: [
+              {
+                sourceKind: "user_message",
+                text,
+                sourceSeq: 12,
+                highlightRanges: [
+                  { start, end: start + 9 },
+                  { start: start + 10, end: start + 14 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      archived: { total: 0, totalCapped: false, results: [] },
+    };
+    renderPalette();
+    await openThreadSearch();
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.matches("[data-palette-thread-excerpt]"))
+          return new DOMRect(0, 0, 360, 16);
+        if (this.matches("mark"))
+          return this.textContent === "dashboard"
+            ? new DOMRect(270, 0, 70, 16)
+            : new DOMRect(344, 0, 30, 16);
+        return new DOMRect();
+      });
+    try {
+      fireEvent.change(screen.getByRole("combobox"), {
+        target: { value: "dashboard data" },
+      });
+      const excerpt = screen
+        .getByRole("option")
+        .querySelector("[data-palette-thread-excerpt]");
+      expect(excerpt?.textContent).toMatch(/^….*dashboard data/);
+      expect(
+        Array.from(
+          excerpt?.querySelectorAll("mark") ?? [],
+          (mark) => mark.textContent,
+        ),
+      ).toEqual(["dashboard", "data"]);
+    } finally {
+      rect.mockRestore();
+    }
   });
 
   it("opens an archived message match with its anchor", async () => {
@@ -2046,7 +2143,7 @@ describe("CommandPalette", () => {
 
     await waitFor(() => expect(optionTitles()).toHaveLength(1));
     expect(selectedOption()?.textContent).toContain("Open terminal");
-    expect(selectedOption()?.textContent).not.toContain("Workspace");
+    expect(selectedOption()?.textContent).not.toContain("Files and terminal");
     expect(within(commandList()).queryAllByRole("group")).toHaveLength(0);
   });
 
@@ -2057,7 +2154,7 @@ describe("CommandPalette", () => {
 
     for (const [query, title] of [
       ["window and layout", "Toggle panel"],
-      ["workspace", "Open terminal"],
+      ["files and terminal", "Open terminal"],
       ["composer and models", "Focus composer"],
     ]) {
       fireEvent.change(searchField(), { target: { value: query } });
@@ -2264,6 +2361,56 @@ describe("CommandPalette", () => {
       fireEvent.keyDown(searchField(), { key: "Enter" });
 
       await waitFor(() => expect(testState.calls).toEqual(["plugin-ran"]));
+    },
+  );
+
+  it.each([
+    { mode: "commands", key: "c", shiftKey: false },
+    { mode: "threads", key: "c", shiftKey: false },
+    { mode: "commands", key: "C", shiftKey: true },
+    { mode: "threads", key: "C", shiftKey: true },
+  ])(
+    "types a bare $key shortcut into the $mode search instead of running it",
+    async ({ mode, key, shiftKey }) => {
+      const run = vi.fn();
+      setPluginSlotRegistrations(
+        "linear",
+        collectPluginAppRegistrations({
+          __bbPluginApp: true,
+          setup(app) {
+            app.commands.register({
+              id: "new-issue",
+              title: "Linear: new issue",
+              run,
+            });
+          },
+        }),
+      );
+      testState.overrides = [
+        {
+          command: "plugin:linear/new-issue",
+          shortcut: {
+            key: "c",
+            mod: false,
+            meta: false,
+            control: false,
+            alt: false,
+            shift: shiftKey,
+          },
+        },
+      ];
+      renderPalette();
+      fireEvent.keyDown(window, { key, shiftKey });
+      expect(run).toHaveBeenCalledTimes(1);
+      run.mockClear();
+
+      if (mode === "commands") await openPalette();
+      else await openThreadSearch();
+      await waitFor(() => expect(searchField()).toBeTruthy());
+
+      expect(fireEvent.keyDown(searchField(), { key, shiftKey })).toBe(true);
+      expect(run).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeTruthy();
     },
   );
 

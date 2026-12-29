@@ -1,13 +1,21 @@
 import { createContext, useContext, useMemo } from "react";
 import { useAtomValue } from "jotai";
-import { sidebarThreadLifecyclesAtom } from "../preferences/atoms.js";
 import {
-  experimental_useSidebarThreads,
-  type PluginSidebarProject,
-  type PluginSidebarSection,
-  type PluginSidebarThread,
-  type PluginSidebarThreadsState,
-} from "@get-bb/plugin-sdk/app";
+  sidebarThreadLifecyclesAtom,
+  sidebarOrganizationModeAtom,
+  sidebarGroupThreadsByEnvironmentAtom,
+  sidebarGroupByReadStatusAtom,
+  sidebarChronologicalSortAtom,
+  sidebarSortDirectionAtom,
+} from "../preferences/atoms.js";
+import { usePreferencesReady } from "../preferences/PreferencesSync.js";
+import {
+  useSidebarThreads,
+  type SidebarProject as PluginSidebarProject,
+  type SidebarSection,
+  type SidebarThread as PluginSidebarThread,
+  type SidebarThreadsState,
+} from "@get-bb/plugin/ui";
 import type { SidebarThread } from "./sidebar-thread.js";
 
 export interface SidebarProject {
@@ -25,8 +33,8 @@ export interface SidebarHost {
 }
 
 export interface SidebarData {
-  status: PluginSidebarThreadsState["status"];
-  sections: readonly PluginSidebarSection[];
+  status: SidebarThreadsState["status"];
+  sections: readonly SidebarSection[];
   projects: SidebarProject[];
   personalProject: SidebarProject | null;
   hostsById: ReadonlyMap<string, SidebarHost>;
@@ -81,10 +89,10 @@ const EMPTY_THREADS: SidebarThread[] = [];
 const EMPTY_HOSTS: readonly SidebarHost[] = [];
 
 export function buildSidebarData(
-  status: PluginSidebarThreadsState["status"],
+  status: SidebarThreadsState["status"],
   threads: readonly PluginSidebarThread[],
   projects: readonly PluginSidebarProject[],
-  sections: readonly PluginSidebarSection[],
+  sections: readonly SidebarSection[],
   hosts: readonly SidebarHost[] = [],
   previous: SidebarData | null = null,
 ): SidebarData {
@@ -152,19 +160,19 @@ export function buildSidebarData(
 }
 
 interface SidebarDataCacheEntry {
-  status: PluginSidebarThreadsState["status"];
+  status: SidebarThreadsState["status"];
   threads: readonly PluginSidebarThread[];
   projects: readonly PluginSidebarProject[];
-  sections: readonly PluginSidebarSection[];
+  sections: readonly SidebarSection[];
   hosts: readonly SidebarHost[];
   data: SidebarData;
 }
 
 let sidebarDataCache: SidebarDataCacheEntry | null = null;
 
-export function getSidebarData(state: PluginSidebarThreadsState): SidebarData {
+export function getSidebarData(state: SidebarThreadsState): SidebarData {
   const cached = sidebarDataCache;
-  const hosts = state.experimental_hosts ?? EMPTY_HOSTS;
+  const hosts = state.hosts ?? EMPTY_HOSTS;
   if (
     cached !== null &&
     cached.status === state.status &&
@@ -211,11 +219,31 @@ export function useSidebarProjectName(
 
 export function useSidebarData() {
   const lifecycles = useAtomValue(sidebarThreadLifecyclesAtom);
-  const state = experimental_useSidebarThreads({
-    experimental_lifecycles: lifecycles,
+  const preferencesReady = usePreferencesReady();
+  const mode = useAtomValue(sidebarOrganizationModeAtom);
+  const groupEnvironments = useAtomValue(sidebarGroupThreadsByEnvironmentAtom);
+  const groupUnread = useAtomValue(sidebarGroupByReadStatusAtom);
+  const sort = useAtomValue(sidebarChronologicalSortAtom);
+  const direction = useAtomValue(sidebarSortDirectionAtom);
+  const paginate =
+    mode === "chronological" &&
+    (sort === "updated" || sort === "none") &&
+    direction !== "ascending" &&
+    !groupEnvironments &&
+    !groupUnread &&
+    lifecycles.length === 1 &&
+    lifecycles[0] === "active";
+  const state = useSidebarThreads({
+    lifecycles: lifecycles,
+    enabled: preferencesReady,
+    paginateActive: paginate,
   });
   return useMemo(
-    () => ({ ...getSidebarData(state), archived: state.experimental_archived }),
+    () => ({
+      ...getSidebarData(state),
+      archived: state.archived,
+      page: state.page,
+    }),
     [state],
   );
 }

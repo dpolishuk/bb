@@ -26,13 +26,18 @@ const SOURCE_EXTENSIONS = [
   ".cjs",
 ];
 
-export async function findPluginSdkInstallImports(
-  rootDir: string,
-): Promise<PluginSdkInstallImport[]> {
+async function readEntries(rootDir: string) {
   const manifest = await readPluginPackageJsonFile(
     join(rootDir, "package.json"),
   );
-  const bb = isRecord(manifest) && isRecord(manifest.bb) ? manifest.bb : {};
+  return isRecord(manifest) && isRecord(manifest.bb) ? manifest.bb : {};
+}
+
+export async function findPluginSdkInstallImports(
+  rootDir: string,
+  entries?: Partial<Record<PluginEntryKind, string | undefined>>,
+): Promise<PluginSdkInstallImport[]> {
+  const bb = entries ?? (await readEntries(rootDir));
   const pluginRoot = await realpath(rootDir);
   const found: PluginSdkInstallImport[] = [];
   for (const entry of ["server", "host", "app"] as const) {
@@ -54,13 +59,10 @@ export async function findPluginSdkInstallImports(
         }
         if (!/^@(?:get-)?bb\/plugin-sdk(?:\/|$)/u.test(specifier)) continue;
         const sdkSpecifier = specifier.replace(/^@bb\//u, "@get-bb/");
-        if (
-          !isPluginSdkImportProvided(entry, sdkSpecifier, names) &&
-          !reported.has(specifier)
-        ) {
-          reported.add(specifier);
-          found.push({ entry, file: relativeFile, specifier });
-        }
+        if (isPluginSdkImportProvided(entry, sdkSpecifier, names)) continue;
+        if (reported.has(specifier)) continue;
+        reported.add(specifier);
+        found.push({ entry, file: relativeFile, specifier });
       }
     }
   }

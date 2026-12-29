@@ -28,6 +28,24 @@ async function writePlugin(files: Record<string, string>): Promise<string> {
 }
 
 describe("findPluginSdkInstallImports", () => {
+  it("names each import once for a file that an entry reaches, and ignores types", async () => {
+    const dir = await writePlugin({
+      "host.ts": 'export * from "./adapter.js";',
+      "adapter.ts": [
+        'import { bridge } from "@get-bb/plugin-sdk/provider-bridge";',
+        'export { other } from "@get-bb/plugin-sdk/provider-bridge";',
+      ].join("\n"),
+      "app.tsx":
+        'import type { Bridge } from "@get-bb/plugin-sdk/provider-bridge";',
+    });
+    expect(await findPluginSdkInstallImports(dir)).toEqual([
+      {
+        entry: "host",
+        file: "adapter.ts",
+        specifier: "@get-bb/plugin-sdk/provider-bridge",
+      },
+    ]);
+  });
   it("skips type-only relative imports and follows runtime re-exports through cycles", async () => {
     const dir = await writePlugin({
       "server.ts": [

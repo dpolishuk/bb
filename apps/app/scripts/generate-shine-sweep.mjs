@@ -3,12 +3,21 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 
-const appDir = dirname(dirname(fileURLToPath(import.meta.url)));
-const outputPath = join(appDir, "src", "components", "ui", "shine-sweep.png");
+const repoRoot = dirname(
+  dirname(dirname(dirname(fileURLToPath(import.meta.url)))),
+);
+const outputPath = join(
+  repoRoot,
+  "packages",
+  "shared-ui",
+  "src",
+  "styles",
+  "shine-sweep.png",
+);
 
 const WIDTH = 128;
 const HEIGHT = 2;
-const FRAME_COUNT = 30;
+const FRAME_COUNT = 8;
 const LOOP_SECONDS = 1;
 const EDGE_ALPHA = 0.5;
 const BYTES_PER_PIXEL = 4;

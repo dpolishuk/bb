@@ -1,4 +1,5 @@
 import {
+  afterCommit,
   createQueuedThreadMessageInTransaction,
   getThread,
   deleteCoalescedQueuedThreadMessageInTransaction,
@@ -89,6 +90,7 @@ export function postCoalescedSystemNotice<State>(
           threadId: args.threadId,
           content: next.input,
           senderThreadId: null,
+          senderUserId: null,
           model: args.execution.model,
           reasoningLevel: args.execution.reasoningLevel,
           permissionMode: args.execution.permissionMode,
@@ -97,7 +99,7 @@ export function postCoalescedSystemNotice<State>(
           sendAt,
           payload: { kind: "inline" },
           systemNotice: next.notice,
-          deliveryMode: "steer",
+          deliveryMode: "steer-if-supported",
           coalesce: {
             key: args.coalesceKey,
             state: JSON.stringify(next.state),
@@ -107,19 +109,14 @@ export function postCoalescedSystemNotice<State>(
     },
     { behavior: "immediate" },
   );
-  switch (write.kind) {
-    case "none":
-      return null;
-    case "withdrawn":
-      emitPluginMessageCancelled(toThreadQueuedMessage(write.row));
-      deps.hub.notifyThread(args.threadId, ["queue-changed"]);
-      return null;
-    case "created":
+  if (write.kind === "none") return null;
+  afterCommit(deps.db, () => {
+    if (write.kind === "created") {
       emitPluginMessageQueued(toThreadQueuedMessage(write.row));
-      deps.hub.notifyThread(args.threadId, ["queue-changed"]);
-      return write.row;
-    case "merged":
-      deps.hub.notifyThread(args.threadId, ["queue-changed"]);
-      return write.row;
-  }
+    } else if (write.kind === "withdrawn") {
+      emitPluginMessageCancelled(toThreadQueuedMessage(write.row));
+    }
+    deps.hub.notifyThread(args.threadId, ["queue-changed"]);
+  });
+  return write.kind === "withdrawn" ? null : write.row;
 }

@@ -5,7 +5,7 @@ import type {
   CompactionSettings,
   ConversationId,
 } from "@earendil-works/pi-durable";
-import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import type { ThreadDelta } from "@get-bb/plugin/provider-bridge";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAttachments } from "./attachments.js";
 import { CACHE_RETENTION } from "./cache-lifetimes.js";
@@ -37,6 +37,8 @@ import {
   type Rest,
 } from "./idle-compaction.js";
 import { createStopLedger } from "./machine-tools.js";
+import { createPictureShrinker } from "./picture-shrinker.js";
+import { pictureSight } from "./read-pictures.js";
 import { COMPACTION_ENTRY_KIND } from "./translate.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -53,7 +55,7 @@ describe("the size at which a thread at rest is compacted", () => {
     expect(idleTokensOf(undefined)).toBe(IDLE_TOKENS);
     expect(idleTokensOf(-1)).toBe(IDLE_TOKENS);
     expect(idleTokensOf("many")).toBe(IDLE_TOKENS);
-    const check = idleCompactionSettings.idleCompactTokens.experimental_schema;
+    const check = idleCompactionSettings.idleCompactTokens.schema;
     expect(check.safeParse(0).success).toBe(true);
     expect(check.safeParse(-5).success).toBe(false);
     expect(check.safeParse(1.5).success).toBe(false);
@@ -249,7 +251,8 @@ function startServer(
   const echo = createEchoModels();
   const attachments = createAttachments({
     threadOf: (conversationId) => harness.threadOf(conversationId),
-    models: () => echo.models,
+    sight: (model) => pictureSight(echo.models, model),
+    shrink: createPictureShrinker(undefined).shrink,
   });
   const idle = createIdleCompaction({
     harness: () => harness.current(),
@@ -285,6 +288,7 @@ function startServer(
       callTool: () => Promise.reject(new Error("not called here")),
       modelsChanged: () => {},
       readAttachment: () => Promise.reject(new Error("no attachments")),
+      writeAttachment: () => Promise.reject(new Error("no attachments")),
     },
     log,
     presenters: new Map(),

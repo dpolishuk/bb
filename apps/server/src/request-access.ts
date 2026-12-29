@@ -1,3 +1,11 @@
+import { readPrimaryHostIdFromDataDir } from "./services/hosts/primary-host.js";
+import {
+  getOwnerUserId,
+  getUserByIdentity,
+  hostIdForConnectMachine,
+  type DbConnection,
+} from "@bb/db";
+import type { ExperimentalPluginHttpCaller } from "@get-bb/plugin-sdk";
 import { isLoopbackAddress } from "@bb/config/loopback";
 import type { Context } from "hono";
 import { getCookie } from "hono/cookie";
@@ -28,21 +36,40 @@ export type RequestAccess =
       via: "local" | "in-process" | "plugin" | "connect" | "open";
     }
   | { kind: "owner"; via: "credential"; credential: AccessCredential }
-  | { kind: "machine"; via: "connect" | "host-key" }
+  /** Somebody else's bb account, let in by bb connect. */
+  | { kind: "owner"; via: "account"; userId: string }
+  | { kind: "machine"; via: "host-key"; hostId: string }
+  | {
+      kind: "machine";
+      via: "connect";
+      connectMachineId: string | null;
+      /** Whose bb account the machine is on. Undefined for the owner's. */
+      userId?: string;
+    }
   | { kind: "oauth" }
   | {
       kind: "anonymous";
       via: "connect" | "direct";
       problem: AccessProblem | null;
+      /** A bb account that nobody here has. It may use an invite. */
+      account?: BbAccount;
     };
 
+export interface BbAccount {
+  id: string;
+  name: string | null;
+}
+
 export type AccessProblem =
+  | "person_removed"
   | "credential_requires_https"
   | "access_token_expired"
   | "invalid_dpop_proof";
 
 export function accessProblemMessage(problem: AccessProblem): string {
   switch (problem) {
+    case "person_removed":
+      return "This account has no access to this bb. Ask its owner for an invite.";
     case "credential_requires_https":
       return CREDENTIAL_REQUIRES_HTTPS_MESSAGE;
     case "access_token_expired":
@@ -61,6 +88,7 @@ declare module "hono" {
 type RequestReader = Pick<Context, "req">;
 
 export interface RequestAccessDeps {
+  db: DbConnection;
   access: AccessService;
   config: { serverPort: number };
   machineAuth: Pick<MachineAuthService, "verifyDaemonHostKey">;
@@ -133,12 +161,49 @@ function sanitizeGateHeaders(context: Context, keepGateHeaders: boolean): void {
   for (const name of gateHeaders) headers.delete(name);
 }
 
-function connectAccess(gateAuth: string | undefined): RequestAccess {
-  switch (gateAuth) {
+function gateAccount(context: RequestReader): BbAccount | null {
+  const id = context.req.header("x-bb-gate-account-id")?.trim();
+  if (id === undefined || id === "") return null;
+  const name = context.req.header("x-bb-gate-account-name") ?? "";
+  try {
+    return { id, name: decodeURIComponent(name).trim() || null };
+  } catch {
+    return { id, name: null };
+  }
+}
+
+function connectAccess(
+  context: RequestReader,
+  db: DbConnection,
+): RequestAccess {
+  const account = gateAccount(context);
+  const person =
+    account === null
+      ? null
+      : getUserByIdentity(db, { provider: "bb", subject: account.id });
+  switch (context.req.header("x-bb-gate-auth")) {
     case "session":
       return { kind: "owner", via: "connect" };
+    case "account":
+      if (person !== null)
+        return { kind: "owner", via: "account", userId: person.id };
+      return {
+        kind: "anonymous",
+        via: "connect",
+        ...(account === null
+          ? { problem: null }
+          : { problem: "person_removed", account }),
+      };
     case "machine":
-      return { kind: "machine", via: "connect" };
+      if (account !== null && person === null)
+        return { kind: "anonymous", via: "connect", problem: null };
+      return {
+        kind: "machine",
+        via: "connect",
+        connectMachineId:
+          context.req.header("x-bb-gate-machine-id")?.trim() || null,
+        ...(person === null ? {} : { userId: person.id }),
+      };
     case "oauth":
       return { kind: "oauth" };
     default:
@@ -239,10 +304,15 @@ async function directAccess(
     }
     if (
       !context.req.path.startsWith("/internal/") &&
-      !token.startsWith(ACCESS_TOKEN_PREFIX) &&
-      (await deps.machineAuth.verifyDaemonHostKey(token)) !== null
+      !token.startsWith(ACCESS_TOKEN_PREFIX)
     ) {
-      return { kind: "machine", via: "host-key" };
+      const verified = await deps.machineAuth.verifyDaemonHostKey(token);
+      if (verified !== null)
+        return {
+          kind: "machine",
+          via: "host-key",
+          hostId: verified.metadata.hostId,
+        };
     }
   }
   const ticket = WEBSOCKET_PATH_PATTERN.test(context.req.path)
@@ -285,7 +355,7 @@ export async function resolveRequestAccess(
     marker !== undefined && deps.access.isTunnelMarker(marker.trim());
   sanitizeGateHeaders(context, viaTunnel);
   const access = viaTunnel
-    ? connectAccess(context.req.header(`${GATE_HEADER_PREFIX}auth`))
+    ? connectAccess(context, deps.db)
     : openWhenSignInIsOptional(
         await directAccess(context, deps, remoteAddress),
         deps,
@@ -302,6 +372,36 @@ export function getRequestAccess(context: RequestAccessReader): RequestAccess {
   return access;
 }
 
+export function requestCaller(
+  context: RequestAccessReader,
+  db: DbConnection,
+  dataDir: string,
+): ExperimentalPluginHttpCaller {
+  const access = getRequestAccess(context);
+  if (access.kind === "owner") {
+    if (
+      access.via === "account" ||
+      (access.via === "credential" &&
+        access.credential.userId !== getOwnerUserId(db))
+    )
+      return { kind: "other" };
+    return {
+      kind: "owner",
+      serverHostId: readPrimaryHostIdFromDataDir({ dataDir }),
+    };
+  }
+  if (access.kind !== "machine") return { kind: "other" };
+  if (access.via === "host-key")
+    return { kind: "machine", hostId: access.hostId };
+  return {
+    kind: "machine",
+    hostId:
+      access.connectMachineId === null
+        ? null
+        : hostIdForConnectMachine(db, access.connectMachineId),
+  };
+}
+
 export function isMachineRequest(context: RequestAccessReader): boolean {
   return getRequestAccess(context).kind === "machine";
 }
@@ -316,6 +416,8 @@ const PUBLIC_API_REQUESTS = new Set([
   "GET /api/v1/access/session",
   "POST /api/v1/access/pairings/redeem",
   "POST /api/v1/access/token",
+  "POST /api/v1/people/join",
+  "POST /api/v1/people/join/preview",
 ]);
 
 export function requiresAuthenticatedAccess(

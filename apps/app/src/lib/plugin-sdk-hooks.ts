@@ -85,6 +85,7 @@ import {
   withRetiredAppPanelMembers,
 } from "@/lib/plugin-panel-controller";
 import {
+  getAnyPanelTabOwnerId,
   getThreadFixedTabOwnerId,
   getPluginFixedTabOwnerId,
   useAppFixedTabTarget,
@@ -152,6 +153,7 @@ export async function callPluginRpc(
   pluginId: string,
   method: string,
   input?: unknown,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   try {
     let serializedInput: string;
@@ -166,6 +168,7 @@ export async function callPluginRpc(
         method: "POST",
         headers: { "content-type": "application/json" },
         body: serializedInput,
+        signal,
       },
     );
     const body = (await response.json().catch(() => null)) as {
@@ -333,7 +336,9 @@ function useExperimentalFixedTabTarget<Target extends JsonValue>(
       ? getPluginFixedTabOwnerId(pluginId, tab.panelId)
       : tab.context.kind === "thread"
         ? getThreadFixedTabOwnerId(pluginId)
-        : getPluginFixedTabOwnerId(pluginId, tab.context.panelId),
+        : tab.context.kind === "panel"
+          ? getAnyPanelTabOwnerId(pluginId)
+          : getPluginFixedTabOwnerId(pluginId, tab.context.panelId),
     tab.id,
   );
   if (state === null || tab.experimental_target === undefined) return null;
@@ -835,7 +840,8 @@ const rpcQueryHosts = new WeakMap<
   Map<string | null, RpcQueryHost>
 >();
 
-function rpcQueryHostFor(
+export { watchRpcStream } from "@get-bb/plugin-sdk/internal/rpc-query-host";
+export function rpcQueryHostFor(
   pluginId: string | null,
   queryClient: QueryClient,
 ): RpcQueryHost {
@@ -849,7 +855,8 @@ function rpcQueryHostFor(
   const host: RpcQueryHost = {
     pluginId,
     queryClient,
-    call: (id, method, input) => callPluginRpc(fetch, id, method, input),
+    call: (id, method, input, signal) =>
+      callPluginRpc(fetch, id, method, input, signal),
     watch: (id, method, read) => {
       const target = {
         kind: "plugin-read",

@@ -167,6 +167,7 @@ describe("GET /api/v1/system/usage-limits", () => {
               supportsThreadRename: false,
               supportsServiceTier: false,
               supportsNativeUserQuestion: false,
+              supportsSubagentMessaging: false,
               supportsFork: false,
               supportsSessionRewind: false,
               modelCatalogScope: "workspace",
@@ -207,7 +208,7 @@ describe("GET /api/v1/system/usage-limits", () => {
             ? [request.command.providerId]
             : [],
         ),
-      ).toEqual(["acp-opencode"]);
+      ).toEqual(["acp-opencode", "acp-antigravity"]);
     });
   });
 

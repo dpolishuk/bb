@@ -15,7 +15,7 @@ import { getAppSettings } from "@bb/db";
 import type { HostDaemonBridgeLaunch } from "@bb/host-daemon-contract";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
+import { getPermissionCeilingFor } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
   requireEnvironment,
@@ -454,6 +454,7 @@ export function appendCustomModels(
 export function resolveSystemExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
+  userId?: string,
 ): Promise<SystemExecutionOptionsResponse> {
   return resolveExecutionOptions(
     deps,
@@ -465,6 +466,7 @@ export function resolveSystemExecutionOptions(
           requiredModel: query.selectedModel ?? null,
           selectedModel: query.selectedModel,
         },
+    userId,
   );
 }
 
@@ -483,6 +485,7 @@ async function resolveExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
   access: ProviderModelCatalogAccess,
+  userId?: string,
 ): Promise<SystemExecutionOptionsResponse> {
   if (query.providerId === undefined) {
     await deps.providerRegistry.whenRegistrationsSettled();
@@ -538,7 +541,7 @@ async function resolveExecutionOptions(
         ? providers[0]
         : requestedProvider;
 
-  const permissionCeiling = getHostPermissionCeiling(deps, hostId);
+  const permissionCeiling = getPermissionCeilingFor(deps, hostId, userId);
 
   if (!modelsProvider) {
     return {
@@ -569,7 +572,7 @@ async function resolveExecutionOptions(
         customModels: listVisibleCustomModels(deps),
         models: serverPlaced?.models ?? [],
         providerId: modelsProvider.id,
-        selectedOnlyModels: [],
+        selectedOnlyModels: serverPlaced?.selectedOnlyModels ?? [],
       },
     );
     return {
@@ -630,14 +633,14 @@ export async function loadServerPlacedProviderModels(
     const listed = (await registration.serverBridge?.listModels()) ?? null;
     return {
       models:
-        listed ??
+        listed?.models ??
         registration.fallbackModels.map((model) => ({
           ...model,
           supportedReasoningEfforts: model.supportedReasoningEfforts.map(
             (effort) => ({ ...effort }),
           ),
         })),
-      selectedOnlyModels: [],
+      selectedOnlyModels: listed?.selectedOnlyModels ?? [],
       modelLoadError: null,
     };
   } catch (error) {

@@ -1941,6 +1941,39 @@ describe("buildThreadTimelineFromEvents", () => {
     });
   });
 
+  it.each(["same page", "earlier page"])(
+    "shows no failed steer for a message that went back to the queue (%s)",
+    (placement) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const steerRequest = event.clientTurnRequested({
+        target: { kind: "steer", expectedTurnId: "turn-1" },
+        text: "Unread steer",
+      });
+      const page = [event.turnStarted({ turnId: "turn-1" }), steerRequest];
+      const returned = event.clientTurnRejected({
+        requestId: steerRequest.data.requestId,
+        reason: "returned_to_queue",
+      });
+      const samePage = placement === "same page";
+
+      const rows = buildTimelineRows(
+        fromRows(samePage ? [...page, returned] : page),
+        "idle",
+        null,
+        {
+          acceptedClientRequestEvents: [],
+          rejectedClientRequestEvents: samePage ? [] : fromRows([returned]),
+        },
+      );
+
+      expect(
+        rows.filter(
+          (row) => row.kind === "conversation" && row.role === "user",
+        ),
+      ).toEqual([]);
+    },
+  );
+
   it("uses rejected context to render a failed steer across a page boundary", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const steerRequest = event.clientTurnRequested({
@@ -3063,6 +3096,36 @@ describe("buildThreadTimelineFromEvents", () => {
     );
 
     expect(finalRows.map((row) => row.change.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("counts a stored-cut diff by the line counts recorded for the full diff", () => {
+    const rows = collectFileChangeRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 0 }),
+        fileChangeItemEvent({
+          changes: [
+            {
+              path: "generated.json",
+              kind: "add",
+              diff: "line\nline\n…[1,000,000 more characters truncated]",
+              truncation: {
+                originalLength: 1_000_010,
+                diffStats: { added: 200_002, removed: 0 },
+              },
+            },
+            { path: "small.ts", kind: "add", diff: "a\nb\n" },
+          ],
+          itemId: "file-edit-1",
+          seq: 1,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(rows.map((row) => row.change.diffStats)).toEqual([
+      { added: 200_002, removed: 0 },
+      { added: 2, removed: 0 },
+    ]);
   });
 
   it("keeps file changes from different turns that reuse the same item id", () => {

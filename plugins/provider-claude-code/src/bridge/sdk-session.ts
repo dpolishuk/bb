@@ -1,7 +1,8 @@
-import { experimental_spawnHostProcess as spawn } from "@get-bb/plugin-sdk/process";
+import { spawnHostProcess as spawn } from "@get-bb/plugin/process";
 import {
   query,
   type CanUseTool,
+  type McpHttpServerConfig,
   type McpSdkServerConfigWithInstance,
   type McpServerStatus,
   type OnElicitation,
@@ -15,9 +16,9 @@ import {
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
-  experimental_isProviderBridgeRecording,
-  experimental_recordProviderChildIo,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  isProviderBridgeRecording,
+  recordProviderChildIo,
+} from "@get-bb/plugin/provider-bridge";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import {
   isMissingClaudeCliMessage,
@@ -34,9 +35,12 @@ export interface SdkSessionOptions {
   sessionId?: string;
   permissionMode?: ClaudePermissionMode;
   allowBypassPermissions: boolean;
-  sandbox?: Options["sandbox"];
+  sandbox?: Options["sandbox"] & Settings["sandbox"];
   hooks?: Options["hooks"];
-  mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
+  mcpServers?: Record<
+    string,
+    McpSdkServerConfigWithInstance | McpHttpServerConfig
+  >;
   allowedTools?: string[];
   disallowedTools?: string[];
   canUseTool?: CanUseTool;
@@ -138,7 +142,7 @@ function spawnRecordedClaudeProcess(args: {
   child.stderr?.setEncoding("utf8").on("data", (data: string) => {
     args.onStderr(data);
   });
-  experimental_recordProviderChildIo(child, { threadId: args.threadId });
+  recordProviderChildIo(child, { threadId: args.threadId });
   return child as SpawnedProcess;
 }
 
@@ -192,6 +196,20 @@ export class SdkSession {
 
   canPushInput(): boolean {
     return !this.inputDone;
+  }
+
+  async waitForInitialization(): Promise<void> {
+    const query = this.query;
+    if (!query) {
+      throw new Error("Claude SDK input stream is closed");
+    }
+    try {
+      await query.initializationResult();
+    } catch (error) {
+      throw new Error(
+        buildSdkDoneErrorMessage({ error, stderrTail: this.stderrTail }),
+      );
+    }
   }
 
   async setPermissionMode(mode: ClaudePermissionMode): Promise<void> {
@@ -264,7 +282,7 @@ export class SdkSession {
       cwd: this.options.cwd,
       systemPrompt: this.options.systemPrompt,
       ...permissionOptions,
-      ...(experimental_isProviderBridgeRecording()
+      ...(isProviderBridgeRecording()
         ? {
             spawnClaudeCodeProcess: (spawnOptions: SpawnOptions) =>
               spawnRecordedClaudeProcess({

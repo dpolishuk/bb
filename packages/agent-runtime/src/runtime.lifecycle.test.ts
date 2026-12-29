@@ -1078,6 +1078,7 @@ describe("createAgentRuntime lifecycle", () => {
 
       await expect(
         runtime.steerTurn({
+          interrupt: true,
           additionalDirectories: [],
           additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223r",
@@ -1408,6 +1409,7 @@ describe("createAgentRuntime lifecycle", () => {
       const methodsBeforeSteer = recordedMethods(record).length;
 
       await runtime.steerTurn({
+        interrupt: true,
         additionalDirectories: [],
         additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223x",

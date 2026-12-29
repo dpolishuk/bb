@@ -628,6 +628,7 @@ const pendingInteractionBaseSchema = z.object({
   createdAt: z.number().int().nonnegative(),
   expiresAt: z.number().int().nonnegative().nullable().optional(),
   resolvedAt: z.number().int().nonnegative().nullable(),
+  resolvedByUserId: z.string().min(1).optional(),
 });
 
 const providerPendingInteractionBaseSchema =
@@ -721,6 +722,7 @@ const interactionLifecycleRecordBaseSchema = z.object({
   id: z.string().min(1),
   status: pendingInteractionStatusSchema,
   statusReason: z.string().nullable(),
+  resolvedByUserId: z.string().min(1).optional(),
 });
 
 const interactionLifecycleProviderOriginSchema = z.object({
@@ -806,6 +808,9 @@ export function toInteractionLifecycle(
     id: interaction.id,
     status: interaction.status,
     statusReason: interaction.statusReason,
+    ...(interaction.resolvedByUserId === undefined
+      ? {}
+      : { resolvedByUserId: interaction.resolvedByUserId }),
   };
   if (isPluginPendingInteraction(interaction)) {
     const { data: _data, ...payload } = interaction.payload;

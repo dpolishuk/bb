@@ -4,7 +4,7 @@ bb harness is the provider this plugin registers: an agent that runs inside the 
 needs no project or machine to start, and reaches machines only through tool calls. This file is
 the inventory of what it still lacks, measured against Do Code's agent, which it is modelled on.
 
-Last updated 2026-12-05. Keep it current: move an item when its state changes, and delete it
+Last updated 2026-12-11. Keep it current: move an item when its state changes, and delete it
 when it ships.
 
 ## Not yet proven
@@ -22,36 +22,32 @@ when it ships.
 
 Agreed as later work, in rough order of value.
 
-- **Pictures in the agent's replies.** The agent cannot show a picture to the person. Farther:
-  it needs a way to put bytes into bb's attachment store from the server and a reply item that
-  shows one; a server bridge has neither.
+- **Pictures in the agent's replies.** A picture a tool shows the model (a `read`, a script's
+  reads and `image()`) is shown to the person too, as an image row after the call's
+  (`src/shown-pictures.ts`). The agent still cannot put a picture in the text of its reply, and
+  a background script's pictures reach neither the model nor the person.
 - **Resizing pictures.** A picture `read` from a machine is made smaller on that machine (PNG
-  and JPEG, with `jpeg-js` and `pngjs`, as Do Code does). A picture a person attaches is not: one
-  over 3.5 MB is not shown and the model is told. Doing it in the server would mean decoding on
-  the server's event loop and keeping the smaller copy somewhere, since the conversation keeps
-  only a reference to an attachment. A PNG or JPEG over 25 megapixels, and a GIF or WebP over
-  3.5 MB, are refused by `read`; Do Code asks ImageMagick, `sips` or `ffmpeg` on the machine for
-  the first, bb harness does not.
+  and JPEG, with `jpeg-js` and `pngjs`, as Do Code does). A PNG or JPEG a person attaches that is
+  over what the model takes is made smaller in the server, in a worker thread, to the same limits,
+  and the smaller copy is kept among the project's attachments. A PNG or JPEG over 25 megapixels,
+  and a GIF or WebP over 3.5 MB, are still refused, attached or `read`; Do Code asks ImageMagick,
+  `sips` or `ffmpeg` on the machine for the first, bb harness does not.
 - **PDFs as documents.** pi-ai takes only text and pictures, so a PDF is named, not read; the
   agent can put it on a machine with `save_attachment` and read it there.
-- **The rest of a cut script output.** What a script prints past its limit (16,000 tokens
-  unless it asks) is not kept: pi-durable saves the whole text through a writer the server
-  bridge does not have, so the result says to print less or ask for more
-  (`src/code-mode.ts`). Keeping the last cut output with the conversation and a global to
-  read it by offset would end the second run.
 - **Whole return types from `help`.** `tools.bb({ method: "help", args })` tells a method's
   arguments in full, but what it returns is the catalog's text, cut at 300 characters
   (`RETURN_TEXT_LIMIT` in `scripts/generate-sdk-catalog.mjs`), as in the skill's pages.
 - **The slash-command menu with no machine.** Typing `/` in the composer of a bb-harness
   thread on a server with no machine says "Failed to load commands" (the commands route asks a
   machine).
-- **Background commands.** `bash` blocks until the command's shell exits or times out, and
-  refuses a time limit over 600 seconds. Do Code's agent can start a command, carry on, and be
-  told when it ends. The machine side already keeps a command running without the server
-  (`src/command-runner.ts`, `src/command-store.ts`), so this is mostly a tool and a wake. Until
-  then a process the agent leaves in the background (`nohup ... &`) outlives the call, but
-  what it writes to the command's own output after the call returned is read by nobody and the
-  write fails, so it needs an output of its own (`> file 2>&1`).
+- **Background work: what is left.** A script goes on in the background (README, "Background
+  scripts"), and that is how a long command is run: `bash` itself still blocks its script until
+  the command's shell exits or times out. Not built: parking a waiting script without its
+  worker (each of the 64 holds about 14 MB while it waits), a queue past the cap, output past
+  1 MiB per job, and a background script in the mode with direct tools only, which has no
+  `codemode`. A process the agent leaves in the background of a command (`nohup ... &`) still
+  outlives the call, and what it writes to the command's own output after the call returned is
+  read by nobody and the write fails, so it needs an output of its own (`> file 2>&1`).
 - **Compaction: what is left.** Compaction at rest, from the cache near the window, and on
   request are built (`src/idle-compaction.ts`, README "Compaction"). Not built:
   - A compaction asked for that a server restart cuts off is stopped and its turn is reported

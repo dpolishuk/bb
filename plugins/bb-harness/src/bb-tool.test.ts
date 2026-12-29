@@ -269,7 +269,7 @@ describe("asking the bb tool for help", () => {
     );
     const send = String((await call("help", " threads.send ")).value);
     expect(send).toContain(
-      '\n  mode: "auto" | "queue-if-active" | "start" | "steer" | "steer-if-active";\n',
+      '\n  mode: "auto" | "queue-if-active" | "start" | "steer" | "steer-if-active" | "steer-if-supported";\n',
     );
     expect(send).toContain('`prompt: "..."` is taken as an `input`');
     expect(send).not.toContain("ThreadSendArgs");
@@ -296,6 +296,14 @@ describe("asking the bb tool for help", () => {
     expect(nested).not.toContain("\nthreads.get(");
     const blocked = String((await call("help", "realtime")).value);
     expect(blocked).toContain("(cannot be called from a script)");
+    const self = await call("help", "self");
+    expect(self.isError).toBe(false);
+    expect(self.value).toBe(
+      'self()\nThis thread\'s own ids. It takes no args: { method: "self" }.\n\nReturns: { threadId: string; projectId: string | null; }',
+    );
+    expect(String((await call("help", "help")).value)).toContain(
+      '{ method: "help", args: "threads.spawn" }',
+    );
     const areas = await call("help");
     expect(areas.isError).toBe(false);
     expect(String(areas.value)).toMatch(

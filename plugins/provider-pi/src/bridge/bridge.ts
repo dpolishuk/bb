@@ -13,13 +13,13 @@ import {
   THREAD_DELTA_GRAMMAR_V3,
   THREAD_DELTA_NOTIFICATION_METHOD,
   buildShellEnvOverrides,
-  experimental_buildProviderCliEnv as buildProviderCliEnv,
+  buildProviderCliEnv,
   bridgeRequestEnvelopeSchema,
   createBridgeIo,
   createBridgeLineHandler,
   createPendingToolCallTracker,
   decodeBridgeJsonRpcResponse,
-  experimental_defineProviderBridge,
+  defineProviderBridge,
   initializeParamsSchema,
   providerInstallationRunParamsSchema,
   providerInstallationStatusParamsSchema,
@@ -39,7 +39,7 @@ import {
   type InitializeResult,
   type ThreadDelta,
   type ThreadEventContextWindowUsage,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { createPiDeltaTranslator } from "../delta-translation.js";
 import {
@@ -535,6 +535,7 @@ async function handleRequest(
           steerMode: "inject",
           skills: { configure: true },
           commands: { list: false },
+          mcpServers: { http: false },
         },
       };
       sendResult(request.id, result);
@@ -625,6 +626,17 @@ function toPiSessionParams(
   });
 }
 
+function piBridgeErrorCode(error: unknown): number {
+  if (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT
+  ) {
+    return BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT;
+  }
+  return BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR;
+}
+
 async function handleModelList(
   id: string | number,
   params: { cwd?: string; envVars?: Record<string, string> },
@@ -653,7 +665,7 @@ async function handleModelList(
   } catch (error) {
     sendError(
       id,
-      -32000,
+      piBridgeErrorCode(error),
       error instanceof Error ? error.message : String(error),
     );
   }
@@ -923,7 +935,7 @@ async function handleThreadFork(
     rmSync(targetSessionFile, { force: true });
     sendError(
       id,
-      -32000,
+      piBridgeErrorCode(error),
       error instanceof Error ? error.message : String(error),
     );
     return;
@@ -1120,7 +1132,7 @@ async function handleTurnStart(
   } catch (error) {
     sendError(
       id,
-      -32000,
+      piBridgeErrorCode(error),
       error instanceof Error ? error.message : String(error),
     );
   }
@@ -1281,7 +1293,7 @@ function piSessionPaths(): {
   return { env: process.env, bridgeDataDir };
 }
 
-export const experimental_providerBridge = experimental_defineProviderBridge({
+export const providerBridge = defineProviderBridge({
   handleLine,
   start: (context) => {
     bridgeDataDir = context.dataDir;

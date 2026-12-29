@@ -8,7 +8,11 @@ import type {
 import type { PluginProviderIconRegistration } from "../app-contract.js";
 
 type ExpectedBbPluginApiKey =
+  | "internal_DO_NOT_USE_database"
+  | "internal_DO_NOT_USE_onThreadWrite"
+  | "internal_DO_NOT_USE_people"
   | "internal_DO_NOT_USE_recordPluginUse"
+  | "internal_DO_NOT_USE_terminalShells"
   | "agents"
   | "background"
   | "cli"
@@ -85,6 +89,7 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginHttp",
   "PluginHttpAuthMode",
   "PluginHttpHandler",
+  "ExperimentalPluginHttpCaller",
   "PluginHttpRouteOptions",
   "PluginInteractionCancelReason",
   "PluginInteractionDescription",
@@ -99,6 +104,11 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginMentionProviderRegistration",
   "PluginMentionSearchContext",
   "PluginMentionTrigger",
+  "ExperimentalPluginMcpServer",
+  "ExperimentalPluginSourceTool",
+  "ExperimentalPluginSourceToolNamespace",
+  "ExperimentalPluginToolSource",
+  "ExperimentalPluginToolSourceListing",
   "ExperimentalPluginMentionImage",
   "PluginProviderCapabilities",
   "PluginProviderComposerAction",
@@ -141,6 +151,7 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginUi",
   "PluginServerAccess",
   "ServerAccessGrant",
+  "ServerAccessListening",
   "ServerAccessProviderDeclaration",
   "ServerAccessRouteKind",
   "ThreadDeleteFinalizeHookContext",
@@ -155,8 +166,12 @@ const EXPECTED_RPC_ROOT_TYPE_EXPORTS = [
   "ExperimentalPluginRpcCaller",
   "ExperimentalPluginRpcHandlerContext",
   "ExperimentalPluginRpcHandlersWithContext",
+  "ExperimentalPluginRpcUser",
   "ExperimentalRpcKeyedMethod",
   "ExperimentalRpcKeyedValue",
+  "PluginAccess",
+  "PluginAccessRole",
+  "PluginRpcAccess",
   "PluginRpcCallArgs",
   "PluginRpcContract",
   "PluginRpcError",

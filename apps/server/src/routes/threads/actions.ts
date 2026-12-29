@@ -10,9 +10,12 @@ import {
   getQueuedThreadMessage,
   getThread,
   listActiveVisiblePinnedThreadRootsWithPendingInteractionState,
+  pinMemberThread,
   pinThread,
+  reorderMemberPinnedThread,
   reorderPinnedThread,
   reorderQueuedThreadMessage,
+  setMemberThreadState,
   setQueuedThreadMessageGroupBoundary,
   unarchiveThread,
   unpinThread,
@@ -39,6 +42,14 @@ import {
 } from "@bb/domain";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import {
+  getCaller,
+  memberOf,
+  requireQueuedMessageAuthor,
+  viewDeps,
+  type CallerReader,
+} from "../../services/access/access-check.js";
+import { toOwnThreadResponse } from "../../services/threads/own-thread-response.js";
 import {
   emitPluginMessageCancelled,
   emitPluginMessageQueued,
@@ -72,13 +83,14 @@ import {
 } from "../../services/threads/thread-send.js";
 import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
 import { editThreadMessage } from "../../services/threads/thread-edit-message.js";
-import { clearThreadContext } from "../../services/threads/thread-context-clear.js";
+import { clearThreadContextOnRequest } from "../../services/threads/thread-context-clear.js";
 import {
   buildExecutionOptions,
   dispatchThreadUnarchiveCommand,
   prepareTurnSubmitCommandPayload,
 } from "../../services/threads/thread-commands.js";
 import { getLastProviderThreadId } from "../../services/threads/thread-events.js";
+import { windowOwner } from "../../services/threads/window-owner.js";
 import { stopThreadForCurrentState } from "../../services/threads/thread-lifecycle.js";
 import {
   buildThreadStatusChangeMetadata,
@@ -97,8 +109,9 @@ import {
 } from "../../services/threads/thread-provisioning.js";
 import { archiveThreadAndChildren } from "../../services/threads/thread-archive.js";
 import {
-  resolveRequestSource,
-  type ResolvePluginRpcCaller,
+  attributeToVerifiedCaller,
+  getRequestSource,
+  getRequestUser,
 } from "../../request-context.js";
 import {
   requireThreadCommandEnvironment,
@@ -223,11 +236,7 @@ function assertPinnedThreadOrderResult(
 /** Transport re-sends arrive within seconds; this only has to outlast them. */
 const SEND_REPLAY_WINDOW_MS = 60_000;
 
-export function registerThreadActionRoutes(
-  app: Hono,
-  deps: AppDeps,
-  plugins: { resolveRpcCaller: ResolvePluginRpcCaller },
-): void {
+export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   const { post, patch, del } = typedRoutes<PublicApiSchema>(app, {
     onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
   });
@@ -239,16 +248,32 @@ export function registerThreadActionRoutes(
   const keyedSends = new Map<string, Promise<SendMessageResponse>>();
   post(routes.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const attributedPayload = {
+      ...payload,
+      ...attributeToVerifiedCaller(deps.logger, getRequestSource(context), {
+        senderThreadId: payload.senderThreadId,
+        originPluginId: payload.originPluginId,
+      }),
+    };
+    const senderUserId = getRequestUser(context);
     const key = context.req.header(IDEMPOTENCY_KEY_HEADER);
     if (key === undefined) {
       return context.json(
-        await acceptThreadSendRequest(deps, { payload, thread }),
+        await acceptThreadSendRequest(deps, {
+          payload: attributedPayload,
+          senderUserId,
+          thread,
+        }),
       );
     }
     const id = `${thread.id} ${key}`;
     let result = keyedSends.get(id);
     if (result === undefined) {
-      result = acceptThreadSendRequest(deps, { payload, thread });
+      result = acceptThreadSendRequest(deps, {
+        payload: attributedPayload,
+        senderUserId,
+        thread,
+      });
       keyedSends.set(id, result);
       result.then(
         () => {
@@ -271,6 +296,7 @@ export function registerThreadActionRoutes(
     const result = await editThreadMessage(deps, {
       environment,
       payload,
+      senderUserId: getRequestUser(context),
       thread,
     });
     return context.json(result);
@@ -285,8 +311,14 @@ export function registerThreadActionRoutes(
 
   post(routes.createQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const { senderThreadId } = attributeToVerifiedCaller(
+      deps.logger,
+      getRequestSource(context),
+      { senderThreadId: payload.senderThreadId, originPluginId: undefined },
+    );
     const queuedMessage = await createQueuedMessageForThread(deps, {
-      payload,
+      payload: { ...payload, senderThreadId },
+      senderUserId: getRequestUser(context),
       thread,
     });
     return context.json(queuedMessage, 201);
@@ -339,9 +371,20 @@ export function registerThreadActionRoutes(
     );
   });
 
+  const requireAuthor = (
+    context: CallerReader & {
+      req: { param(name: string): string | undefined };
+    },
+  ) =>
+    requireQueuedMessageAuthor(deps.db, getCaller(context), {
+      threadId: context.req.param("id") ?? "",
+      queuedMessageId: context.req.param("queuedMessageId") ?? "",
+    });
+
   patch(routes.updateQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadQueueIsWritable(thread);
+    requireAuthor(context);
     if (
       payload.sendAt !== undefined &&
       payload.sendAt !== null &&
@@ -438,6 +481,7 @@ export function registerThreadActionRoutes(
   post(routes.holdQueuedMessageForEdit, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadQueueIsWritable(thread);
+    requireAuthor(context);
     return context.json(
       holdQueuedMessageForEdit(deps, {
         queuedMessageId: context.req.param("queuedMessageId"),
@@ -456,6 +500,7 @@ export function registerThreadActionRoutes(
   });
 
   del(routes.deleteQueuedMessage, (context) => {
+    requireAuthor(context);
     const queuedMessage = getQueuedThreadMessage(
       deps.db,
       context.req.param("queuedMessageId"),
@@ -503,14 +548,13 @@ export function registerThreadActionRoutes(
 
   post(routes.compact, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    await compactThreadContext(deps, thread);
+    await compactThreadContext(deps, thread, getRequestUser(context));
     return context.json(operationInProgress());
   });
 
   post(routes.clearContext, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const environment = await requireThreadCommandEnvironment(deps, { thread });
-    await clearThreadContext(deps, { environment, thread });
+    await clearThreadContextOnRequest(deps, thread);
     return context.json(operationComplete());
   });
 
@@ -573,7 +617,7 @@ export function registerThreadActionRoutes(
       execution,
       input: [],
       permissionEscalation: "deny",
-      target: { mode: "auto", expectedTurnId: null },
+      target: { mode: "auto", expectedTurnId: null, interrupt: true },
       thread,
     });
     const result = await runLiveHostCommand(deps, {
@@ -608,6 +652,7 @@ export function registerThreadActionRoutes(
     const delivered = deps.hub.notifyThreadOpen(
       { projectId: publicThread.projectId, threadId: publicThread.id },
       { split: payload.split ?? "replace", file },
+      windowOwner(deps.db, getCaller(context).principal),
     );
     return context.json({ delivered });
   });
@@ -617,12 +662,24 @@ export function registerThreadActionRoutes(
     const delivered = deps.hub.notifyThreadPaneAction(
       { projectId: publicThread.projectId, threadId: publicThread.id },
       payload.action,
+      windowOwner(deps.db, getCaller(context).principal),
     );
     return context.json({ delivered });
   });
 
   post(routes.pin, (context) => {
     const publicThread = requirePublicThread(deps.db, context.req.param("id"));
+    const userId = memberOf(context, deps.db);
+    if (userId !== null) {
+      pinMemberThread(deps.db, viewDeps(context, deps).db, {
+        userId,
+        threadId: publicThread.id,
+      });
+      deps.hub.notifyPersonOfThread(userId, publicThread.id, [
+        "pin-state-changed",
+      ]);
+      return context.json(toOwnThreadResponse(context, deps, publicThread));
+    }
     const thread = pinThread(deps.db, deps.hub, {
       threadId: publicThread.id,
     });
@@ -634,6 +691,18 @@ export function registerThreadActionRoutes(
 
   post(routes.unpin, (context) => {
     const publicThread = requirePublicThread(deps.db, context.req.param("id"));
+    const userId = memberOf(context, deps.db);
+    if (userId !== null) {
+      setMemberThreadState(deps.db, {
+        userId,
+        threadId: publicThread.id,
+        set: { pinnedAt: null, pinSortKey: null },
+      });
+      deps.hub.notifyPersonOfThread(userId, publicThread.id, [
+        "pin-state-changed",
+      ]);
+      return context.json(toOwnThreadResponse(context, deps, publicThread));
+    }
     const thread = unpinThread(deps.db, deps.hub, {
       threadId: publicThread.id,
     });
@@ -647,21 +716,30 @@ export function registerThreadActionRoutes(
     const thread = await regenerateThreadTitle(deps, {
       thread: requirePublicThread(deps.db, context.req.param("id")),
     });
-    return context.json(toThreadResponseFromThread(deps, { thread }));
+    return context.json(toOwnThreadResponse(context, deps, thread));
   });
 
   patch(routes.pinOrder, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const move = {
+      threadId: thread.id,
+      previousThreadId: payload.previousThreadId,
+      nextThreadId: payload.nextThreadId,
+    };
+    const userId = memberOf(context, deps.db);
     assertPinnedThreadOrderResult(
-      reorderPinnedThread({
-        db: deps.db,
-        notifier: deps.hub,
-        threadId: thread.id,
-        previousThreadId: payload.previousThreadId,
-        nextThreadId: payload.nextThreadId,
-      }),
+      userId === null
+        ? reorderPinnedThread({ db: deps.db, notifier: deps.hub, ...move })
+        : reorderMemberPinnedThread(deps.db, viewDeps(context, deps).db, {
+            userId,
+            ...move,
+          }),
     );
-    return context.json(buildActivePinnedThreadRootListResponse(deps));
+    if (userId !== null)
+      deps.hub.notifyPersonOfThread(userId, thread.id, ["pin-state-changed"]);
+    return context.json(
+      buildActivePinnedThreadRootListResponse(viewDeps(context, deps)),
+    );
   });
 
   post(routes.archiveAll, (context) => {
@@ -674,7 +752,7 @@ export function registerThreadActionRoutes(
         threadId: thread.id,
         alreadyArchivedAt: thread.archivedAt,
         archivedThreadIds,
-        source: resolveRequestSource(context, plugins.resolveRpcCaller),
+        source: getRequestSource(context),
       },
       thread.archivedAt === null
         ? "Thread archived"
@@ -703,7 +781,7 @@ export function registerThreadActionRoutes(
       {
         threadId: thread.id,
         archivedAt: thread.archivedAt,
-        source: resolveRequestSource(context, plugins.resolveRpcCaller),
+        source: getRequestSource(context),
       },
       "Thread unarchived",
     );
@@ -746,7 +824,7 @@ export function registerThreadActionRoutes(
       throw new ApiError(
         409,
         "invalid_request",
-        "Thread is no longer idle, so its workspace cannot be restored",
+        "Thread is no longer idle, so its environment cannot be restored",
       );
     }
     const restoringThread = requirePublicThread(deps.db, thread.id);
@@ -756,13 +834,30 @@ export function registerThreadActionRoutes(
       buildThreadStatusChangeMetadata(deps, restoringThread),
     );
     scheduleThreadProvisioningAdvance(deps, thread.id);
-    return context.json(
-      toThreadResponseFromThread(deps, { thread: restoringThread }),
-    );
+    return context.json(toOwnThreadResponse(context, deps, restoringThread));
   });
 
+  /** What a member has read is theirs alone. Null for the owner. */
+  function setOwnReadState(
+    context: CallerReader,
+    threadId: string,
+    lastReadAt: number | null,
+  ) {
+    const thread = requirePublicThread(deps.db, threadId);
+    const userId = memberOf(context, deps.db);
+    if (userId === null) return null;
+    setMemberThreadState(deps.db, {
+      userId,
+      threadId: thread.id,
+      set: { lastReadAt },
+    });
+    deps.hub.notifyPersonOfThread(userId, thread.id, ["read-state-changed"]);
+    return toOwnThreadResponse(context, deps, thread);
+  }
+
   post(routes.read, (context) => {
-    requirePublicThread(deps.db, context.req.param("id"));
+    const own = setOwnReadState(context, context.req.param("id"), Date.now());
+    if (own !== null) return context.json(own);
     const thread = updateThread(deps.db, deps.hub, context.req.param("id"), {
       lastReadAt: Date.now(),
     });
@@ -773,7 +868,8 @@ export function registerThreadActionRoutes(
   });
 
   post(routes.unread, (context) => {
-    requirePublicThread(deps.db, context.req.param("id"));
+    const own = setOwnReadState(context, context.req.param("id"), null);
+    if (own !== null) return context.json(own);
     const thread = updateThread(deps.db, deps.hub, context.req.param("id"), {
       lastReadAt: null,
     });

@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  definePluginApp,
   Markdown,
-  experimental_Diff as Diff,
-  experimental_FileLink as FileLink,
-  experimental_copyToClipboard,
   UrlLink,
-  useBbNavigate,
-  useRealtime,
-  useRpc,
-  type PluginNavPanelProps,
-  type PluginRpcResult,
-  type ExperimentalThreadActionTabProps,
-} from "@get-bb/plugin-sdk/app";
+  type NavPanelProps,
+  Diff,
+  FileLink,
+  copyToClipboard,
+  type ThreadActionTabProps,
+} from "@get-bb/plugin/ui";
+import { Navigate, Shell, Workspace, type Client } from "@get-bb/plugin";
+import { definePlugin, useObserve, useService } from "@get-bb/plugin/app";
 import {
   buildSuggestions,
   matchesQuery,
@@ -24,8 +21,9 @@ import {
   type Suggestion,
   type SuggestionIcon,
 } from "./app-logic.js";
-import type { githubRpcContract } from "./server.js";
+import { GitHub } from "./contract.js";
 import { toast } from "sonner";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
@@ -52,20 +50,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { EmptyState } from "./components/empty-state.js";
 import { isNonImeKey } from "@/lib/ime-keyboard";
 
-type IssueDetail = PluginRpcResult<
-  (typeof githubRpcContract)["getIssue"]
->["issue"];
-type PullDetail = PluginRpcResult<
-  (typeof githubRpcContract)["getPull"]
->["pull"];
+type GitHubClient = Client<typeof GitHub, "app">;
+type IssueDetail = Awaited<ReturnType<GitHubClient["getIssue"]>>["issue"];
+type PullDetail = Awaited<ReturnType<GitHubClient["getPull"]>>["pull"];
 type PullCheck = PullDetail["checks"][number];
 type ReviewThread = PullDetail["reviewThreads"][number];
 type PullFile = PullDetail["files"][number];
-type Status = PluginRpcResult<(typeof githubRpcContract)["status"]>;
+type Status = Awaited<ReturnType<GitHubClient["status"]>>;
 type RepoInfo = Status["repos"][number];
-type LinksMap = PluginRpcResult<
-  (typeof githubRpcContract)["listLinks"]
->["links"];
+type LinksMap = Awaited<ReturnType<GitHubClient["listLinks"]>>["links"];
 type ThreadLink = LinksMap[string][number];
 
 function errorText(error: unknown): string {
@@ -84,7 +77,7 @@ function relativeTime(iso: string): string {
 const PANEL_PATH = "github";
 
 function useSubPathRoute(subPath: string): [Route, (route: Route) => void] {
-  const bbNavigate = useBbNavigate();
+  const bbNavigate = useService(Navigate);
   const route = useMemo(() => parseSubPath(subPath), [subPath]);
   const navigate = useCallback(
     (next: Route) => {
@@ -99,41 +92,18 @@ function useItems(kind: "issue" | "pr"): {
   items: Item[] | null;
   error: string | null;
 } {
-  const rpc = useRpc<typeof githubRpcContract>();
-  const [state, setState] = useState<{
-    items: Item[] | null;
-    error: string | null;
-  }>({
-    items: null,
-    error: null,
-  });
-  const refetch = useCallback(() => {
-    rpc.call("listItems", { kind }).then(
-      (result) => setState({ items: result.items, error: null }),
-      (error: unknown) => setState({ items: null, error: errorText(error) }),
-    );
-  }, [rpc, kind]);
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-  useRealtime("data-changed", refetch);
-  return state;
+  const read = useObserve(useService(GitHub).listItems({ kind }));
+  return {
+    items: read.status === "ready" ? read.data.items : null,
+    error: read.status === "error" ? errorText(read.error) : null,
+  };
 }
 
+const NO_LINKS: LinksMap = {};
+
 function useLinks(): LinksMap {
-  const rpc = useRpc<typeof githubRpcContract>();
-  const [links, setLinks] = useState<LinksMap>({});
-  const refetch = useCallback(() => {
-    rpc.call("listLinks").then(
-      (result) => setLinks(result.links),
-      () => {},
-    );
-  }, [rpc]);
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-  useRealtime("links-changed", refetch);
-  return links;
+  const read = useObserve(useService(GitHub).listLinks());
+  return "data" in read && read.data ? read.data.links : NO_LINKS;
 }
 
 function useSpawn(): {
@@ -144,21 +114,20 @@ function useSpawn(): {
   ) => void;
   spawningKey: string | null;
 } {
-  const rpc = useRpc<typeof githubRpcContract>();
-  const navigate = useBbNavigate();
+  const github = useService(GitHub);
+  const navigate = useService(Navigate);
   const [spawningKey, setSpawningKey] = useState<string | null>(null);
   const spawn = useCallback(
     (method: "startWork" | "startReview", repo: string, number: number) => {
       setSpawningKey(`${repo}#${number}`);
-      rpc
-        .call(method, { repo, number })
+      github[method]({ repo, number })
         .then((result) => {
           navigate.toThread(result.threadId);
         })
         .catch((error: unknown) => toast.error(errorText(error)))
         .finally(() => setSpawningKey(null));
     },
-    [rpc, navigate],
+    [github, navigate],
   );
   return { spawn, spawningKey };
 }
@@ -166,18 +135,18 @@ function useSpawn(): {
 let viewerLogin: string | null = null;
 
 function useViewer(): string | null {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const [login, setLogin] = useState<string | null>(viewerLogin);
   useEffect(() => {
     if (viewerLogin !== null) return;
-    rpc.call("viewer").then(
+    github.viewer().then(
       (result) => {
         viewerLogin = result.login;
         setLogin(result.login);
       },
       () => {},
     );
-  }, [rpc]);
+  }, [github]);
   return login;
 }
 
@@ -266,7 +235,7 @@ function StateBadge({ kind, state }: { kind: "issue" | "pr"; state: string }) {
 }
 
 function ThreadPills({ links }: { links: ThreadLink[] | undefined }) {
-  const navigate = useBbNavigate();
+  const workspace = useService(Workspace);
   if (links === undefined || links.length === 0) return null;
   return (
     <span className="flex shrink-0 items-center gap-1">
@@ -276,7 +245,7 @@ function ThreadPills({ links }: { links: ThreadLink[] | undefined }) {
           title={`Open BB thread ${link.threadId}`}
           onClick={(event) => {
             event.stopPropagation();
-            navigate.toThread(link.threadId);
+            workspace.thread(link.threadId).open();
           }}
           variant="secondary"
           className="cursor-pointer whitespace-nowrap hover:bg-accent"
@@ -312,27 +281,27 @@ function LabelChips({
 }
 
 function useIssueMutations() {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const setIssueState = useCallback(
     (repo: string, number: number, state: "open" | "closed") =>
-      rpc
-        .call("setIssueState", { repo, number, state })
+      github
+        .setIssueState({ repo, number, state })
         .then(() =>
           toast.success(
             state === "closed" ? `#${number} closed` : `#${number} reopened`,
           ),
         ),
-    [rpc],
+    [github],
   );
   const setAssignees = useCallback(
     (repo: string, number: number, assignees: string[]) =>
-      rpc.call("setAssignees", { repo, number, assignees }),
-    [rpc],
+      github.setAssignees({ repo, number, assignees }),
+    [github],
   );
   const setLabels = useCallback(
     (repo: string, number: number, labels: string[]) =>
-      rpc.call("setLabels", { repo, number, labels }),
-    [rpc],
+      github.setLabels({ repo, number, labels }),
+    [github],
   );
   return { setIssueState, setAssignees, setLabels };
 }
@@ -567,7 +536,7 @@ function StatusCell({ item }: { item: Item }) {
 }
 
 function RowMenu({ item }: { item: Item }) {
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   const viewer = useViewer();
   const { setIssueState, setAssignees } = useIssueMutations();
   const assignedToMe = viewer !== null && item.assignees.includes(viewer);
@@ -629,12 +598,10 @@ function RowMenu({ item }: { item: Item }) {
         </DropdownMenuItem>
         <DropdownMenuItem
           onSelect={() => {
-            void experimental_copyToClipboard({ text: item.url }).then(
-              (copied) => {
-                if (copied) toast.success("Link copied");
-                else toast.error("Could not copy the link");
-              },
-            );
+            void copyToClipboard({ text: item.url }).then((copied) => {
+              if (copied) toast.success("Link copied");
+              else toast.error("Could not copy the link");
+            });
           }}
         >
           Copy link
@@ -836,18 +803,18 @@ function AssigneePicker({
   assignees: string[];
   onToggle: (login: string, assigned: boolean) => void;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const viewer = useViewer();
   const [users, setUsers] = useState<string[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = useCallback(() => {
     if (users !== null) return;
-    rpc.call("assignableUsers", { repo }).then(
+    github.assignableUsers({ repo }).then(
       (result) => setUsers(result.users),
       (error: unknown) => setLoadError(errorText(error)),
     );
-  }, [rpc, repo, users]);
+  }, [github, repo, users]);
 
   const ordered =
     users === null
@@ -908,17 +875,17 @@ function LabelPicker({
   labels: string[];
   onToggle: (label: string, enabled: boolean) => void;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const [available, setAvailable] = useState<string[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const load = useCallback(() => {
     if (available !== null) return;
-    rpc.call("repositoryLabels", { repo }).then(
+    github.repositoryLabels({ repo }).then(
       (result) => setAvailable(result.labels),
       (error: unknown) => setLoadError(errorText(error)),
     );
-  }, [rpc, repo, available]);
+  }, [github, repo, available]);
 
   const ordered =
     available === null
@@ -975,7 +942,7 @@ function IssueDetailView({
   number: number;
   onBack: () => void;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const links = useLinks();
   const { spawn, spawningKey } = useSpawn();
   const { setIssueState, setAssignees, setLabels } = useIssueMutations();
@@ -985,14 +952,14 @@ function IssueDetailView({
   const [posting, setPosting] = useState(false);
 
   const load = useCallback(() => {
-    rpc.call("getIssue", { repo, number }).then(
+    github.getIssue({ repo, number }).then(
       (result) => {
         setDetail(result.issue);
         setError(null);
       },
       (err: unknown) => setError(errorText(err)),
     );
-  }, [rpc, repo, number]);
+  }, [github, repo, number]);
   useEffect(() => {
     setDetail(null);
     load();
@@ -1052,15 +1019,15 @@ function IssueDetailView({
   const postComment = useCallback(() => {
     if (comment.trim().length === 0) return;
     setPosting(true);
-    rpc
-      .call("commentIssue", { repo, number, body: comment })
+    github
+      .commentIssue({ repo, number, body: comment })
       .then(() => {
         setComment("");
         load();
       })
       .catch((err: unknown) => toast.error(errorText(err)))
       .finally(() => setPosting(false));
-  }, [rpc, repo, number, comment, load]);
+  }, [github, repo, number, comment, load]);
 
   if (error !== null) return <EmptyState message={error} />;
   if (detail === null) {
@@ -1293,7 +1260,7 @@ function ReviewDecisionBadge({ decision }: { decision: string }) {
 function checkDotClass(status: PullCheck["status"]): string {
   if (status === "success") return "bg-green-500";
   if (status === "failure") return "bg-red-500";
-  if (status === "pending") return "animate-pulse bg-yellow-500";
+  if (status === "pending") return "bg-yellow-500";
   return "bg-muted-foreground/50";
 }
 
@@ -1310,13 +1277,15 @@ function ChecksSection({ checks }: { checks: PullCheck[] }) {
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent/50"
         onClick={() => setOpen((prev) => !prev)}
       >
-        <span
+        <ActivityMotion
+          motion="pulse"
+          active={failing === 0 && passing !== checks.length}
           className={`size-2 shrink-0 rounded-full ${
             failing > 0
               ? "bg-red-500"
               : passing === checks.length
                 ? "bg-green-500"
-                : "animate-pulse bg-yellow-500"
+                : "bg-yellow-500"
           }`}
         />
         <span className="font-medium text-foreground">Checks</span>
@@ -1335,7 +1304,9 @@ function ChecksSection({ checks }: { checks: PullCheck[] }) {
               key={`${check.name}-${index}`}
               className="flex items-center gap-2 px-3 py-1.5 text-xs"
             >
-              <span
+              <ActivityMotion
+                motion="pulse"
+                active={check.status === "pending"}
                 className={`size-2 shrink-0 rounded-full ${checkDotClass(check.status)}`}
               />
               <span className="min-w-0 flex-1 truncate text-foreground">
@@ -1565,21 +1536,21 @@ function PullCommentBox({
   number: number;
   onPosted: () => void;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const [comment, setComment] = useState("");
   const [posting, setPosting] = useState(false);
   const post = useCallback(() => {
     if (comment.trim().length === 0) return;
     setPosting(true);
-    rpc
-      .call("commentPull", { repo, number, body: comment })
+    github
+      .commentPull({ repo, number, body: comment })
       .then(() => {
         setComment("");
         onPosted();
       })
       .catch((error: unknown) => toast.error(errorText(error)))
       .finally(() => setPosting(false));
-  }, [rpc, repo, number, comment, onPosted]);
+  }, [github, repo, number, comment, onPosted]);
   return (
     <div className="flex flex-col gap-2">
       <Textarea
@@ -1616,21 +1587,21 @@ function PullDetailView({
   compact?: boolean;
   workspaceEnvironmentId?: string | null;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const links = useLinks();
   const { spawn, spawningKey } = useSpawn();
   const [pull, setPull] = useState<PullDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    rpc.call("getPull", { repo, number }).then(
+    github.getPull({ repo, number }).then(
       (result) => {
         setPull(result.pull);
         setError(null);
       },
       (err: unknown) => setError(errorText(err)),
     );
-  }, [rpc, repo, number]);
+  }, [github, repo, number]);
   useEffect(() => {
     setPull(null);
     load();
@@ -1826,15 +1797,16 @@ function scopeLabel(scope: string): string {
 }
 
 function PullScopeSelect({
+  status,
   scope,
   projectRepos,
   onScopeChange,
 }: {
+  status: Status | null;
   scope: string;
   projectRepos: string[];
   onScopeChange: (scope: string) => void;
 }) {
-  const { status } = useStatus();
   const repos = useMemo(() => {
     const tracked = status?.repos.map((entry) => entry.repo) ?? [];
     return [
@@ -1865,28 +1837,58 @@ function PullScopeSelect({
   );
 }
 
-function PullPickerList({
+function PullPicker({
   scope,
   projectRepos,
+  onScopeChange,
   onPick,
 }: {
   scope: string;
   projectRepos: string[];
+  onScopeChange: (scope: string) => void;
   onPick: (repo: string, number: number) => void;
 }) {
   const { items, error } = useItems("pr");
-  if (error !== null) return <EmptyState message={error} />;
-  if (items === null) {
-    return (
-      <DelayedLoading>
-        <div className="flex flex-col gap-2">
-          <Skeleton className="h-5 w-full" />
-          <Skeleton className="h-5 w-5/6" />
-          <Skeleton className="h-5 w-2/3" />
-        </div>
-      </DelayedLoading>
-    );
-  }
+  const { status } = useStatus();
+  if (items === null && error === null) return <DetailSkeleton />;
+  return (
+    <div className="flex flex-col">
+      <div className="sticky -top-4 z-10 -mt-4 flex flex-col gap-3 bg-sidebar pt-4 pb-3">
+        <p className="text-xs text-muted-foreground">
+          No pull request is linked to this thread yet — pick one:
+        </p>
+        <PullScopeSelect
+          status={status}
+          scope={scope}
+          projectRepos={projectRepos}
+          onScopeChange={onScopeChange}
+        />
+      </div>
+      {error !== null ? (
+        <EmptyState message={error} />
+      ) : items !== null ? (
+        <PullPickerList
+          items={items}
+          scope={scope}
+          projectRepos={projectRepos}
+          onPick={onPick}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function PullPickerList({
+  items,
+  scope,
+  projectRepos,
+  onPick,
+}: {
+  items: Item[];
+  scope: string;
+  projectRepos: string[];
+  onPick: (repo: string, number: number) => void;
+}) {
   const open = items.filter(
     (item) =>
       item.state === "OPEN" && scopeIncludes(scope, projectRepos, item.repo),
@@ -1922,8 +1924,8 @@ function PullPickerList({
   );
 }
 
-function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
-  const rpc = useRpc<typeof githubRpcContract>();
+function PullPanelTab({ threadId }: ThreadActionTabProps) {
+  const github = useService(GitHub);
   const [resolved, setResolved] = useState(false);
   const [projectRepos, setProjectRepos] = useState<string[] | null>(null);
   const [chosenScope, setChosenScope] = useState<string | null>(null);
@@ -1935,7 +1937,7 @@ function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
 
   useEffect(() => {
     let cancelled = false;
-    rpc.call("pullForThread", { threadId }).then(
+    github.pullForThread({ threadId }).then(
       (result) => {
         if (cancelled) return;
         if (result.pull !== null) setSelected(result.pull);
@@ -1945,7 +1947,7 @@ function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
         if (!cancelled) setResolved(true);
       },
     );
-    rpc.call("threadRepos", { threadId }).then(
+    github.threadRepos({ threadId }).then(
       (result) => {
         if (!cancelled) setProjectRepos(result.repos);
       },
@@ -1956,7 +1958,7 @@ function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
     return () => {
       cancelled = true;
     };
-  }, [rpc, threadId]);
+  }, [github, threadId]);
 
   if (!resolved || (selected === null && projectRepos === null)) {
     return <DetailSkeleton />;
@@ -1965,25 +1967,14 @@ function PullPanelTab({ threadId }: ExperimentalThreadActionTabProps) {
     const repos = projectRepos ?? [];
     const scope = chosenScope ?? defaultPullScope(repos);
     return (
-      <div className="flex flex-col">
-        <div className="sticky -top-4 z-10 -mt-4 flex flex-col gap-3 bg-sidebar pt-4 pb-3">
-          <p className="text-xs text-muted-foreground">
-            No pull request is linked to this thread yet — pick one:
-          </p>
-          <PullScopeSelect
-            scope={scope}
-            projectRepos={repos}
-            onScopeChange={setChosenScope}
-          />
-        </div>
-        <PullPickerList
-          scope={scope}
-          projectRepos={repos}
-          onPick={(repo, number) =>
-            setSelected({ repo, number, environmentId: null })
-          }
-        />
-      </div>
+      <PullPicker
+        scope={scope}
+        projectRepos={repos}
+        onScopeChange={setChosenScope}
+        onPick={(repo, number) =>
+          setSelected({ repo, number, environmentId: null })
+        }
+      />
     );
   }
   return (
@@ -2007,7 +1998,7 @@ function NewIssueForm({
   onCreated: (repo: string, number: number | null) => void;
   onCancel: () => void;
 }) {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const [repo, setRepo] = useState(repos[0]?.repo ?? "");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
@@ -2015,15 +2006,15 @@ function NewIssueForm({
 
   const create = useCallback(() => {
     setCreating(true);
-    rpc
-      .call("createIssue", { repo, title, body })
+    github
+      .createIssue({ repo, title, body })
       .then((result) => {
         toast.success("Issue created");
         onCreated(repo, result.number);
       })
       .catch((err: unknown) => toast.error(errorText(err)))
       .finally(() => setCreating(false));
-  }, [rpc, repo, title, body, onCreated]);
+  }, [github, repo, title, body, onCreated]);
 
   return (
     <div className="flex max-w-2xl flex-col gap-3">
@@ -2067,35 +2058,24 @@ function NewIssueForm({
   );
 }
 
-function useStatus(): { status: Status | null; refetch: () => void } {
-  const rpc = useRpc<typeof githubRpcContract>();
-  const [status, setStatus] = useState<Status | null>(null);
-  const refetch = useCallback(() => {
-    rpc.call("status").then(
-      (result) => setStatus(result),
-      () => {},
-    );
-  }, [rpc]);
-  useEffect(() => {
-    refetch();
-  }, [refetch]);
-  useRealtime("data-changed", refetch);
-  return { status, refetch };
+function useStatus(): { status: Status | null } {
+  const read = useObserve(useService(GitHub).status());
+  return { status: ("data" in read && read.data) || null };
 }
 
 function PanelHeader() {
-  const rpc = useRpc<typeof githubRpcContract>();
+  const github = useService(GitHub);
   const { status } = useStatus();
   const [syncing, setSyncing] = useState(false);
   const [failed, setFailed] = useState(false);
   const refresh = useCallback(() => {
     setSyncing(true);
     setFailed(false);
-    rpc
-      .call("refresh")
+    github
+      .refresh()
       .catch(() => setFailed(true))
       .finally(() => setSyncing(false));
-  }, [rpc]);
+  }, [github]);
   return (
     <>
       <span className="hidden text-xs text-muted-foreground @min-[40rem]/page-header:inline">
@@ -2123,7 +2103,9 @@ function PanelHeader() {
         onClick={refresh}
         aria-label={syncing ? "Syncing GitHub data" : "Refresh GitHub data"}
       >
-        <RefreshIcon className={syncing ? "animate-spin" : undefined} />
+        <ActivityMotion motion="spin" active={syncing} className="inline-flex">
+          <RefreshIcon />
+        </ActivityMotion>
         <span className="hidden @min-[32rem]/page-header:inline">
           {syncing ? "Syncing…" : "Refresh"}
         </span>
@@ -2135,7 +2117,7 @@ function PanelHeader() {
 const QUERY_KEY = "bb-plugin-github:query";
 const DEFAULT_QUERY = "is:open ";
 
-function GithubPanel({ subPath }: PluginNavPanelProps) {
+function GithubPanel({ subPath }: NavPanelProps) {
   const [route, navigate] = useSubPathRoute(subPath);
   const { status } = useStatus();
   const [query, setQueryState] = useState<string>(() => {
@@ -2323,21 +2305,24 @@ function GithubPanelBody({
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "github",
-    title: "GitHub",
-    icon: "Github",
-    path: "github",
-    component: GithubPanel,
-    headerContent: PanelHeader,
-  });
-  app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "action",
-    id: "pull",
-    title: "GitHub PR",
-    icon: "Github",
-    component: PullPanelTab,
-  });
+export default definePlugin({
+  inject: [GitHub, Navigate, Shell, Workspace],
+  apply(ctx) {
+    ctx.shell.navPanel.add({
+      id: "github",
+      title: "GitHub",
+      icon: "Github",
+      path: "github",
+      component: GithubPanel,
+      headerContent: PanelHeader,
+    });
+    ctx.shell.tab.add({
+      context: { kind: "thread" },
+      availability: "action",
+      id: "pull",
+      title: "GitHub PR",
+      icon: "Github",
+      component: PullPanelTab,
+    });
+  },
 });

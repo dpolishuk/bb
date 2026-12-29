@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { CODE_MODES } from "./code-mode.js";
-import { systemPromptFor } from "./system-prompt.js";
+import {
+  PREAMBLE_SECTION_KEY,
+  splitInstructionSections,
+  systemPromptFor,
+} from "./system-prompt.js";
 
 function sentences(prompt: string): string[] {
   return prompt
@@ -44,6 +48,15 @@ describe("bb harness's system prompt", () => {
       expect(prompt).toContain("`tools.bb` calls bb itself");
       expect(prompt).toContain("A script survives a restart of the server");
       expect(prompt).toContain(
+        "A script still running after 30 seconds goes on in the background",
+      );
+      expect(prompt).toContain(
+        "in a message that begins `[bb background script` and is not from the person",
+      );
+      expect(prompt).toContain(
+        "It is stopped after 60 minutes; ask for another limit, at most 240 minutes",
+      );
+      expect(prompt).toContain(
         "start a thread under this one from a script: `tools.bb` with the method `threads.spawn` and `parentThreadId` set to this thread's own id",
       );
       expect(prompt).toContain("do not wait for it and do not poll it");
@@ -72,13 +85,15 @@ describe("bb harness's system prompt", () => {
         "Each script starts from nothing: no variable or function of an earlier script exists.",
         "keep a JSON value with `store(key, value)` and read it back with `load(key)`",
         "What a script prints is cut at about 16,000 tokens, keeping its start and its end.",
+        "Read the saved rest with `script_output`",
         'ask for more on the first line: `// @options: {"max_output_tokens": 30000}`',
-        'with `"timeout_ms": 1800000` in the options of the first line',
+        'with `"timeout_ms": 7200000` in the options of the first line',
         "also when the command fails, and `output` then ends with a line that says how it ended.",
         "It rejects only when the command could not be run at all: the machine is offline or suspended, or the directory does not exist.",
-        "A command runs for at most 600 seconds, and a longer `timeout_seconds` is refused.",
-        "in the background, where it keeps running after the call returns, with its output in a file of its own: `nohup bash -c 'cmd; echo \"EXIT $?\"' > /tmp/name.log 2>&1 &`.",
-        "Watch the file from a loop inside one script with `tools.wait`, not with one script per look.",
+        "A command is stopped after 120 seconds unless `timeout_seconds` says otherwise.",
+        "In a script that can go to the background it may be as long as the script has left",
+        "not behind `nohup` with a log file to watch",
+        "In a script that waits for its result (`yield_after_ms: null`), more than 600 is refused.",
         "is filled in, a backtick ends it, a backslash escapes.",
         "`write` the text to a file and run or use the file",
         'ask for its arguments first: `await tools.bb({ method: "help", args: "threads.spawn" })`; the skill "bb-sdk" lists every name.',
@@ -155,31 +170,28 @@ describe("bb harness's system prompt", () => {
   });
 
   it("is short", () => {
-    expect(systemPromptFor("direct").length).toBeLessThan(2_060);
-    expect(systemPromptFor("code-only").length).toBeLessThan(7_520);
-    expect(systemPromptFor("both").length).toBeLessThan(7_520);
+    expect(systemPromptFor("direct").length).toBeLessThan(2_500);
+    expect(systemPromptFor("code-only").length).toBeLessThan(8_300);
+    expect(systemPromptFor("both").length).toBeLessThan(8_300);
     expect(systemPromptFor("direct", { webSearch: true }).length).toBeLessThan(
-      2_282,
+      2_722,
     );
     for (const mode of ["code-only", "both"] as const) {
       expect(systemPromptFor(mode, { webSearch: true }).length).toBeLessThan(
-        7_742,
+        8_522,
       );
     }
   });
 
-  it("adds a paragraph on plugin tools only for a thread that has some, and what bb sends as instructions after its own text", () => {
+  it("always includes the plugin tools paragraph statically, and appends what bb sends as instructions after its own text", () => {
     for (const mode of CODE_MODES) {
       const plain = systemPromptFor(mode);
-      expect(systemPromptFor(mode, { pluginTools: false, more: "  " })).toBe(
-        plain,
-      );
-      expect(plain).not.toContain("Plugin tools");
+      expect(systemPromptFor(mode, { more: "  " })).toBe(plain);
+      expect(plain).toContain("Plugin tools\nSome of your tools");
       const prompt = systemPromptFor(mode, {
-        pluginTools: true,
         more: "\nThe house rules of this bb.\n",
       });
-      expect(prompt.startsWith(plain.slice(0, 200))).toBe(true);
+      expect(prompt.startsWith(plain)).toBe(true);
       const paragraph = prompt.indexOf("Plugin tools\nSome of your tools");
       const closing = prompt.indexOf("Work the way a careful engineer would");
       const more = prompt.indexOf("The house rules of this bb.");
@@ -187,7 +199,7 @@ describe("bb harness's system prompt", () => {
       expect(closing).toBeGreaterThan(paragraph);
       expect(more).toBeGreaterThan(closing);
       expect(prompt.endsWith("The house rules of this bb.")).toBe(true);
-      const said = sentences(systemPromptFor(mode, { pluginTools: true }));
+      const said = sentences(plain);
       expect(said.filter((one, index) => said.indexOf(one) !== index)).toEqual(
         [],
       );
@@ -200,8 +212,41 @@ describe("bb harness's system prompt", () => {
         expect(prompt, `${mode}: ${told}`).toContain(told);
       }
     }
-    expect(
-      systemPromptFor("direct", { pluginTools: true, more: "x" }),
-    ).not.toMatch(/codemode|script|tools\.\w/u);
+    expect(systemPromptFor("direct", { more: "x" })).not.toMatch(
+      /codemode|script|tools\.\w/u,
+    );
+  });
+
+  it("splits plugin, dynamic, tool, user and folder instructions into independent sections", () => {
+    expect(splitInstructionSections("   ")).toEqual([]);
+    const combined = [
+      "Preamble line.",
+      'The following instructions come from the BB plugin "tool-fixture" for its tool "fixture_note":',
+      "Use fixture_note.",
+      'The following instructions come from the BB plugin "memory":',
+      "Memory index\n- mem_1: initial",
+      'The following instructions come from the BB plugin "connect":',
+      "Remote URL: https://example.test",
+      'The following dynamic instructions come from the BB plugin "browser-automation":',
+      "Copy previewDirective once.",
+      "The following user instructions come from <dataDir>/AGENTS.md:",
+      "House style.",
+      "The following folder instructions come from AGENTS.md:",
+      "Folder rule.",
+    ].join("\n\n");
+    const sections = splitInstructionSections(combined);
+    for (const entry of sections) {
+      expect(entry.key).toMatch(/^[a-z][a-z0-9_-]*$/u);
+    }
+    expect(sections.map((entry) => entry.key)).toEqual([
+      PREAMBLE_SECTION_KEY,
+      expect.stringMatching(/^plugin_tool-fixture_tool_fixture_note_/u),
+      "plugin_memory",
+      "plugin_connect",
+      "plugin_browser-automation_dynamic",
+      expect.stringMatching(/^user_instructions_datadir_agents_md_/u),
+      expect.stringMatching(/^folder_instructions_agents_md_/u),
+    ]);
+    expect(sections.map((entry) => entry.content).join("\n\n")).toBe(combined);
   });
 });

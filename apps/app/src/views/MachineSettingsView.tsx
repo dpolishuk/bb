@@ -5,7 +5,6 @@ import type { Host, PermissionMode } from "@bb/domain";
 import type { SystemMachineProvider } from "@bb/server-contract";
 import type { HostPlatform } from "@bb/host-daemon-contract";
 import { Button } from "@bb/shared-ui/button";
-import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { Pill } from "@bb/shared-ui/pill";
 import { ResourceOverflowMenu } from "@bb/shared-ui/resource-list";
@@ -28,8 +27,8 @@ import {
   machineStatusTone,
 } from "@/components/machines/machine-status";
 import { canMoveServerHere } from "@/components/machines/server-move";
-import { MachineLabel } from "@/components/machines/MachineLabel";
 import { PageShell } from "@/components/ui/page-shell.js";
+import { PageHeaderActions } from "@/components/layout/page-header-actions";
 import {
   SettingsBadge,
   SettingsDetailRow,
@@ -69,9 +68,9 @@ import {
 } from "@/lib/mutation-errors";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { formatRelativeTime } from "@/lib/relative-time";
-import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
+import { ProviderIconMark } from "@/components/plugin/ProviderIconMark";
 import { getProviderIconInfo } from "@/lib/provider-icon";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 
 const PERMISSION_LIMIT_DESCRIPTION =
   "Highest permission mode any thread on the selected machine may run with. Threads that ask for more resolve down to it, and a provider that supports nothing this low can't run here.";
@@ -204,55 +203,39 @@ export function MachineSettingsHeader({
   onMoveServerHere: () => void;
 }) {
   return (
-    <div className="space-y-3">
-      <Link
-        to={getSettingsTargetPath({ section: "machines" })}
-        className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-      >
-        <Icon name="ChevronLeft" className="size-3.5" />
-        Machines
-      </Link>
-      <div className="flex min-w-0 items-start justify-between gap-3">
-        <div className="min-w-0 space-y-1">
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 className="min-w-0 text-sm font-semibold text-foreground">
-              <MachineLabel host={host} machineProvider={machineProvider} />
-            </h1>
-            {isThisMachine ? <SettingsBadge>This machine</SettingsBadge> : null}
-            {showServerBadge ? <SettingsBadge>Server</SettingsBadge> : null}
-          </div>
-          <div className="flex min-w-0 items-center gap-2">
-            <MachineStatusDot tone={machineStatusTone(host)} />
-            <p className="min-w-0 text-xs text-subtle-foreground/75">
-              {headerMeta({ host, platformLabel, now })}
-            </p>
-          </div>
-          <MachineLifecycleNoticeContent notice={lifecycleNotice} />
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <MachineLifecycleActions
-            host={host}
-            machineProvider={machineProvider}
-            pending={lifecycleActionPending}
-            onSuspend={onSuspend}
-            onResume={onResume}
-            onRetryCleanup={onRetryCleanup}
-          />
-          <ResourceOverflowMenu
-            label={`${host.name} actions`}
-            items={machineActions({
-              host,
-              machineProvider,
-              isPrimary,
-              canMoveServerHere,
-              lifecycleActionPending,
-              onRename,
-              onReconnect,
-              onMoveServerHere,
-            })}
-          />
-        </div>
+    <div className="space-y-1">
+      <div className="flex min-w-0 items-center gap-2">
+        <MachineStatusDot tone={machineStatusTone(host)} />
+        <p className="min-w-0 text-sm leading-5 text-muted-foreground">
+          {headerMeta({ host, platformLabel, now })}
+        </p>
+        {isThisMachine ? <SettingsBadge>This machine</SettingsBadge> : null}
+        {showServerBadge ? <SettingsBadge>Server</SettingsBadge> : null}
       </div>
+      <MachineLifecycleNoticeContent notice={lifecycleNotice} />
+      <PageHeaderActions>
+        <MachineLifecycleActions
+          host={host}
+          machineProvider={machineProvider}
+          pending={lifecycleActionPending}
+          onSuspend={onSuspend}
+          onResume={onResume}
+          onRetryCleanup={onRetryCleanup}
+        />
+        <ResourceOverflowMenu
+          label={`${host.name} actions`}
+          items={machineActions({
+            host,
+            machineProvider,
+            isPrimary,
+            canMoveServerHere,
+            lifecycleActionPending,
+            onRename,
+            onReconnect,
+            onMoveServerHere,
+          })}
+        />
+      </PageHeaderActions>
     </div>
   );
 }
@@ -363,14 +346,7 @@ export function MachineSettingsView() {
   if (host === null) {
     return (
       <PageShell contentClassName="pt-4 md:pt-5">
-        <div className="mx-auto w-full max-w-3xl space-y-3">
-          <Link
-            to={getSettingsTargetPath({ section: "machines" })}
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-          >
-            <Icon name="ChevronLeft" className="size-3.5" />
-            Machines
-          </Link>
+        <div className="mx-auto w-full max-w-3xl">
           <p className="text-sm text-muted-foreground">
             Machine is no longer paired.
           </p>

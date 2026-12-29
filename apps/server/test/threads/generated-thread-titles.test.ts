@@ -1,4 +1,4 @@
-import { createThread, getThread, setAiServiceSelection } from "@bb/db";
+import { createThread, getThread, getOwnerUserId } from "@bb/db";
 import {
   type ResolvedThreadExecutionOptions,
   systemThreadProvisioningEventDataSchema,
@@ -53,7 +53,6 @@ function registerTitleService(harness: TestAppHarness): TestAppHarness {
   registerFakeAiService(harness.deps.aiServices, {
     id: "codex",
     pluginId: "provider-codex",
-    builtin: true,
     complete: (prompt) => completeTitle(prompt),
   });
   return harness;
@@ -210,8 +209,8 @@ describe("generated thread titles", () => {
 
       await vi.waitFor(() => {
         expect(completeTitle).toHaveBeenCalledTimes(1);
-        expect(provisioningEntries(harness, thread.id)[0]?.key).toBe(
-          "workspace-started",
+        expect(provisioningEntries(harness, thread.id)[0]?.text).toBe(
+          "Preparing Worktree…",
         );
       });
       expect(getThread(harness.db, thread.id)?.environmentId).toBeNull();
@@ -244,6 +243,7 @@ describe("generated thread titles", () => {
       });
       const input = textInput("Stop during metadata inference before setup");
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
@@ -337,7 +337,6 @@ describe("generated thread titles", () => {
       const cloud = registerFakeAiService(harness.deps.aiServices, {
         id: "bb",
         pluginId: "bb-ai",
-        builtin: true,
         complete: async () => {
           throw new Error("bb cloud is overloaded");
         },
@@ -464,6 +463,7 @@ describe("generated thread titles", () => {
 
       const input = textInput("Continue this fork and generate a useful title");
       const fork = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: { type: "reuse", environmentId: environment.id },
         input,
         model: "gpt-5",
@@ -554,6 +554,7 @@ describe("generated thread titles", () => {
         );
 
         const thread = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: { type: "reuse", environmentId: environment.id },
           input: [attachment],
           model: "gpt-5",
@@ -661,6 +662,7 @@ describe("generated thread titles", () => {
         status: "ready",
       });
       const thread = createThread(harness.db, harness.hub, {
+        createdByUserId: getOwnerUserId(harness.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -670,6 +672,7 @@ describe("generated thread titles", () => {
       });
 
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
@@ -774,6 +777,7 @@ describe("generated thread titles", () => {
         status: "ready",
       });
       const thread = createThread(harness.db, harness.hub, {
+        createdByUserId: getOwnerUserId(harness.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -783,6 +787,7 @@ describe("generated thread titles", () => {
       });
 
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
@@ -834,7 +839,10 @@ describe("generated thread titles", () => {
   });
   it("skips generation when thread titles are turned off", async () => {
     await withTestHarness(async (harness) => {
-      setAiServiceSelection(harness.db, "thread-title", { mode: "off" });
+      await harness.deps.aiServices.select({
+        task: "thread-title",
+        selection: { mode: "off" },
+      });
       await expect(
         generateThreadMetadataWithOutcome(harness.deps, {
           input: textInput("Improve the generated title fallback path"),

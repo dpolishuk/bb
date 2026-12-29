@@ -38,10 +38,7 @@ import { requireAuthenticatedDaemonSession } from "./session-state.js";
 import { createAttachmentContentResponse } from "../services/projects/attachments.js";
 import { handleHostSessionOpened } from "./session-owner-side-effects.js";
 import { resolveReportedConnectMachineId } from "./hosts.js";
-import {
-  getGateAuthKind,
-  getTrustedRemoteAddress,
-} from "../request-context.js";
+import { getTrustedRemoteAddress } from "../request-context.js";
 import { isLoopbackAddress } from "@bb/config/loopback";
 import { isServerMachineHost } from "../services/hosts/primary-host.js";
 import {
@@ -271,7 +268,7 @@ export function registerInternalSessionRoutes(
       sessionId: session.id,
       route:
         payload.route ??
-        (getGateAuthKind(context) === "machine"
+        (connectMachineId !== undefined
           ? serverAccessProviderForKind(deps, "relay")
           : (() => {
               const address = getTrustedRemoteAddress(context);
@@ -286,6 +283,11 @@ export function registerInternalSessionRoutes(
       hostId: daemon.hostId,
       sessionId: session.id,
       hasMachineCredential: payload.hasMachineCredential,
+    });
+
+    deps.terminalSessions.recordRunningShells({
+      daemonSessionId: session.id,
+      terminalIds: payload.runningTerminalIds,
     });
 
     const { endedInteractiveRequests } = await handleHostSessionOpened(deps, {

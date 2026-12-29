@@ -11,8 +11,9 @@ import {
 import { QueuedMessagesCountPill } from "@/components/promptbox/banner/QueuedMessagesCountPill";
 import {
   getQueuedMessagesDrawerHeight,
-  useWindowHeight,
   QUEUED_MESSAGES_COLLAPSED_HEIGHT,
+  QUEUED_MESSAGE_ROW_HEIGHT,
+  useQueuedMessagesDrawerViewport,
 } from "@/components/promptbox/banner/queued-messages-layout";
 import type { PromptMentionLinkResolver } from "@bb/client-core";
 import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
@@ -41,6 +42,7 @@ export interface QueuedMessageInlineEditor {
   content: ReactNode;
   queuedMessageId: string;
   queuedMessageIndex: number;
+  onCollapse: () => void;
   onDismiss: () => void;
 }
 
@@ -81,6 +83,7 @@ function QueuedMessagesCardFrame({
   return (
     <PromptStackCard
       ariaLabel="Queued messages"
+      collapsedHeight={attached ? QUEUED_MESSAGES_COLLAPSED_HEIGHT : undefined}
       style={{ height }}
       className={cn(
         "relative z-10 flex min-h-0 flex-col overflow-hidden rounded-xl bg-surface-raised-solid shadow-lift",
@@ -112,7 +115,7 @@ function isAttachedToComposer({
 }
 
 function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
-  const windowHeight = useWindowHeight();
+  const drawerViewport = useQueuedMessagesDrawerViewport();
   const now = useSecondTick();
   return (
     <QueuedMessagesCardFrame
@@ -120,7 +123,11 @@ function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
       expanded={props.expanded}
       height={
         props.expanded
-          ? getQueuedMessagesDrawerHeight({ ...props, windowHeight })
+          ? getQueuedMessagesDrawerHeight({
+              ...props,
+              viewport: drawerViewport,
+              availableSurfaceHeight: null,
+            })
           : QUEUED_MESSAGES_COLLAPSED_HEIGHT
       }
       queuedMessageCount={props.queuedMessages.length}
@@ -130,12 +137,17 @@ function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
           {props.queuedMessages.map((message) => (
             <div
               key={message.id}
-              className="flex h-[33px] items-center px-3.5 text-xs"
+              className="flex items-center px-3.5 text-xs"
+              style={{
+                height: QUEUED_MESSAGE_ROW_HEIGHT,
+              }}
             >
               <span className="truncate">
                 {message.payload.kind === "retry"
                   ? queuedMessageFallbackTitle({ ...message, now })
-                  : formatQueuedMessagePreview(message.content)}
+                  : formatQueuedMessagePreview(message.content, {
+                      startsThread: props.threadStatus === "pending",
+                    })}
               </span>
             </div>
           ))}
@@ -149,12 +161,16 @@ function QueuedMessagesListFailure({
   retry,
   ...props
 }: QueuedMessagesListProps & { retry: () => void }) {
-  const windowHeight = useWindowHeight();
+  const drawerViewport = useQueuedMessagesDrawerViewport();
   return (
     <QueuedMessagesCardFrame
       attached={isAttachedToComposer(props)}
       expanded
-      height={getQueuedMessagesDrawerHeight({ ...props, windowHeight })}
+      height={getQueuedMessagesDrawerHeight({
+        ...props,
+        viewport: drawerViewport,
+        availableSurfaceHeight: null,
+      })}
       queuedMessageCount={props.queuedMessages.length}
     >
       <SplitLoadFailure retry={retry} />

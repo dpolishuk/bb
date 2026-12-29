@@ -24,8 +24,11 @@ import {
   createThreadStartup,
 } from "../../../src/services/threads/thread-startup-store.js";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  loadCheckoutPlugin,
+  loadServerPlugin,
+} from "../../helpers/checkout-plugin.js";
+import { createFakePluginHost } from "@get-bb/plugin/bb-only/testing";
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../../src/services/threads/thread-environment-directory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -48,6 +51,7 @@ import {
   threads,
   updateHost,
   updateThread,
+  getOwnerUserId,
 } from "@bb/db";
 import type { JsonValue } from "@bb/domain";
 import { makeHost } from "@bb/test-helpers/domain-fixtures";
@@ -231,7 +235,7 @@ function saveProviderStartup(
         {
           type: "step",
           key: "workspace-started",
-          text: "Preparing workspace",
+          text: "Preparing environment",
           status: "started",
         },
       ],
@@ -573,7 +577,7 @@ describe("core environment orchestration", () => {
         );
         const installed = await harness.pluginService.installPath(pluginDir);
         expect(installed.sourceNotice).toBe(
-          `Installed from a bb-managed workspace. When bb removes that workspace, it copies this plugin to ${preserved} and runs it from there.`,
+          `Installed from a bb-managed folder. When bb removes that folder, it copies this plugin to ${preserved} and runs it from there.`,
         );
 
         await sweepProviderEnvironment(harness.deps, environmentId);
@@ -729,10 +733,11 @@ describe("core environment orchestration", () => {
             admission === "restored dispatch" ? target.id : current.id,
         });
         const busy =
-          "Cannot checkout branch while another thread is using this workspace";
+          "Cannot checkout branch while another thread is using this checkout";
         if (admission === "new reuse") {
           await expect(
             createThreadFromRequest(harness.deps, {
+              createdByUserId: getOwnerUserId(harness.db),
               environment: { type: "reuse", environmentId: target.id },
               input: [{ type: "text", text: "Start", mentions: [] }],
               origin: "app",
@@ -948,21 +953,8 @@ describe("core environment orchestration", () => {
           },
         },
       });
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
+      const registerCheckout = await loadCheckoutPlugin();
+      await registerCheckout(fake.bb);
       const provider =
         fake.harness.registrations.environmentProviders.get("project-checkout");
       if (provider?.apiVersion !== 2 || provider.validate === null)
@@ -976,7 +968,7 @@ describe("core environment orchestration", () => {
       ).toEqual({
         action: "refuse",
         message:
-          "Cannot checkout branch while another thread is using this workspace",
+          "Cannot checkout branch while another thread is using this checkout",
       });
     }));
 
@@ -1593,21 +1585,8 @@ describe("core environment orchestration", () => {
       const fake = createFakePluginHost({
         pluginId: "environment-project-checkout",
       });
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
+      const registerCheckout = await loadCheckoutPlugin();
+      await registerCheckout(fake.bb);
       const provider =
         fake.harness.registrations.environmentProviders.get("project-checkout");
       if (provider === undefined) throw new Error("Missing checkout provider");
@@ -2444,10 +2423,7 @@ describe("existing-path provider selection", () => {
   it.each([
     ["error", "Environment unavailable"],
     ["cleanup", "Environment unavailable"],
-    [
-      "foreign",
-      "Workspace path is a bb-managed workspace owned by another project",
-    ],
+    ["foreign", "Folder path is a bb-managed folder owned by another project"],
   ] as const)("refuses an existing path in %s state", async (state, refusal) =>
     withTestHarness(async (harness) => {
       const fixture = setup(harness, {
@@ -2729,26 +2705,13 @@ describe("worktree adoption cleanup", () => {
         const fake = createFakePluginHost({
           pluginId: "environment-git-worktree",
           experimental_callHostRpc: async ({ method }) => {
-            if (method !== "remove")
+            if (method !== "svc.environment-git-worktree.host.remove")
               throw new Error(`Unexpected host operation: ${method}`);
             return { status: "removed" };
           },
         });
-        const module = z
-          .object({
-            default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-              (value) => typeof value === "function",
-            ),
-          })
-          .parse(
-            await import(
-              new URL(
-                "../../../../../plugins/environment-git-worktree/server.ts",
-                import.meta.url,
-              ).href
-            ),
-          );
-        await module.default(fake.bb);
+        const start = await loadServerPlugin("environment-git-worktree");
+        await start(fake.bb);
         const provider =
           fake.harness.registrations.environmentProviders.get("git-worktree");
         if (provider === undefined)
@@ -2806,7 +2769,7 @@ describe("worktree adoption cleanup", () => {
         );
         if (owned)
           expect(fake.harness.experimental_hostRpcCalls[0]).toMatchObject({
-            method: "remove",
+            method: "svc.environment-git-worktree.host.remove",
             input: { path: existing.path, pathKey: "original-key" },
           });
       }),
@@ -2864,7 +2827,7 @@ it.each([
         await expect(
           cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
         ).rejects.toThrow(
-          "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect the workspace before recovering it.",
+          "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect its folder before recovering it.",
         );
       }
       for (let attempt = 1; attempt <= 5; attempt++) {
@@ -2948,7 +2911,7 @@ it.each([false, true])(
       await expect(
         cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
       ).rejects.toThrow(
-        "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect the workspace before recovering it.",
+        "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect its folder before recovering it.",
       );
       harness.db
         .update(threads)
@@ -3007,6 +2970,8 @@ it.each([false, true])(
           handle: async ({ command }) => {
             if (command.type === "environment.inspect_cleanup")
               return { ok: true, result: inspection };
+            if (command.type === "environment.retire")
+              return { ok: true, result: {} };
             if (command.type === "environment.hook.run") {
               teardownRan = true;
               return { ok: true, result: {} };
@@ -3040,6 +3005,57 @@ it.each([false, true])(
           expect(remove).not.toHaveBeenCalled();
         }
       }
+    });
+  },
+);
+
+it.each([true, false])(
+  "stops an environment's providers before it removes the folder (stopped: %s)",
+  async (stopped) => {
+    await withTestHarness(async (harness) => {
+      const steps: string[] = [];
+      const fixture = setup(harness, {
+        remove: async () => {
+          steps.push("remove");
+          return { status: "removed" as const };
+        },
+      });
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      harness.db
+        .update(threads)
+        .set({ environmentId, status: "idle" })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      registerHostRpcResponder(harness, {
+        hostId: fixture.host.id,
+        sessionId: fixture.session.id,
+        handle: async ({ command }) => {
+          steps.push(command.type);
+          if (command.type === "environment.retire" && !stopped)
+            throw new Error("The provider did not stop");
+          return { ok: true, result: {} } as never;
+        },
+      });
+      for (const [method, path] of [
+        ["POST", `/api/v1/threads/${fixture.thread.id}/archive-all`],
+        ["DELETE", `/api/v1/environments/${environmentId}`],
+      ] as const)
+        expect((await harness.app.request(path, { method })).status).toBe(200);
+      steps.length = 0;
+
+      await sweepProviderEnvironment(harness.deps, environmentId);
+
+      expect(steps).toEqual([
+        "environment.retire",
+        "environment.hook.run",
+        "remove",
+      ]);
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        status: "destroyed",
+        teardownStatus: "removed",
+      });
     });
   },
 );

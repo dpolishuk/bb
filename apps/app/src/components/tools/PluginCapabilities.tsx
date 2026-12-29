@@ -5,6 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { Button } from "@bb/shared-ui/button";
 import type { PluginCapability } from "@bb/server-contract";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import {
   ResourceActionButton,
@@ -25,10 +26,8 @@ import { formatAbsoluteDate } from "@/components/plugin/management/plugin-ui";
 import type { PluginRuntimeStatusPresentation } from "@/components/plugin/management/plugin-status";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
-import {
-  reloadPlugin,
-  type PluginListItem,
-} from "@/hooks/queries/plugin-settings-queries";
+import { type PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+import { reloadPlugin } from "@/hooks/queries/plugin-management-queries";
 import {
   usePluginSlotKind,
   usePluginSlots,
@@ -44,25 +43,28 @@ import {
 import { getPluginHomepageSectionAnchor } from "@/lib/plugin-homepage-section";
 import { projectSkillsQueryKey } from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/sdk";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 
 function pluginActivityIcon(state: "running" | "ok" | "error" | null): {
   name: IconName;
   className: string;
   label: string;
+  shine: boolean;
 } {
   if (state === null) {
     return {
       name: "Clock",
       className: "text-muted-foreground",
       label: "Scheduled",
+      shine: false,
     };
   }
   if (state === "running") {
     return {
       name: "Clock",
-      className: "animate-shine-icon text-muted-foreground",
+      className: "text-muted-foreground",
       label: "Running",
+      shine: true,
     };
   }
   if (state === "ok") {
@@ -70,35 +72,42 @@ function pluginActivityIcon(state: "running" | "ok" | "error" | null): {
       name: "CircleCheck",
       className: "text-success",
       label: "Succeeded",
+      shine: false,
     };
   }
   if (state === "error") {
-    return { name: "CircleX", className: "text-destructive", label: "Failed" };
+    return {
+      name: "CircleX",
+      className: "text-destructive",
+      label: "Failed",
+      shine: false,
+    };
   }
   return {
     name: "Clock",
     className: "text-muted-foreground",
     label: "Scheduled",
+    shine: false,
   };
 }
 
 function pluginServiceStatus(state: "running" | "backoff" | "stopped"): {
   label: string;
-  labelClassName?: string;
+  shine?: boolean;
   statusClassName?: string;
   tone: ResourceStatusTone;
 } {
   if (state === "running") {
     return {
       label: "Running",
-      labelClassName: "animate-shine",
+      shine: true,
       tone: "success",
     };
   }
   if (state === "backoff") {
     return {
       label: "Restarting",
-      labelClassName: "animate-shine",
+      shine: true,
       tone: "muted",
     };
   }
@@ -120,6 +129,7 @@ function PluginActivityState({
       icon={icon.name}
       label={icon.label}
       className={icon.className}
+      shine={icon.shine}
     />
   );
 }
@@ -267,6 +277,13 @@ function pluginAppSurfaceItems(
       slots.diffRenderers,
       "diff-renderer",
       "Replaces how diffs are displayed everywhere in the app.",
+    ),
+    ...namedSlotItems(
+      pluginId,
+      slots.terminalRenderers,
+      "terminal-renderer",
+      "Can draw bb's terminals; configured in Appearance.",
+      () => getSettingsTargetPath({ section: "appearance" }),
     ),
     ...namedSlotItems(
       pluginId,
@@ -446,16 +463,28 @@ function pluginAppSurfaceItems(
           getSettingsTargetPath({ section: "files" }),
         ),
         detail:
-          slot.extensions.length === 0 ? (
+          slot.extensions.length + slot.filenames.length === 0 ? (
             <span>
               Opens files the plugin shows in a plugin-provided viewer.
             </span>
           ) : (
             <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
               <span>Opens these files in a plugin-provided viewer:</span>
-              <span className="font-mono">
-                {slot.extensions.map((extension) => `.${extension}`).join(", ")}
-              </span>
+              {slot.extensions.length > 0 ? (
+                <span className="font-mono">
+                  {slot.extensions
+                    .map((extension) => `.${extension}`)
+                    .join(", ")}
+                </span>
+              ) : null}
+              {slot.filenames.length > 0 ? (
+                <>
+                  <span>
+                    {slot.extensions.length > 0 ? "and files named" : "named"}
+                  </span>
+                  <span className="font-mono">{slot.filenames.join(", ")}</span>
+                </>
+              ) : null}
             </span>
           ),
       })),
@@ -582,7 +611,8 @@ export function PluginIncludes({
 
   const live =
     plugin.status === "running" ||
-    plugin.status === "degraded" ||
+    (plugin.status === "degraded" &&
+      (plugin.context === undefined || plugin.context?.state === "active")) ||
     plugin.status === "needs-configuration";
   const liveCapabilitiesNote =
     "This plugin isn't running, so its commands, settings, agent tools, app surfaces, and thread integrations can't be listed.";
@@ -629,6 +659,8 @@ export function PluginIncludes({
   );
 }
 
+const isMissingSetting = (missing: string) => missing.startsWith("setting ");
+
 function PluginRuntimeStatusAlert({
   plugin,
   runtimeStatus,
@@ -646,8 +678,12 @@ function PluginRuntimeStatusAlert({
   const hasSettingsPage =
     plugin.hasSettings ||
     settingsSections.some((section) => section.pluginId === plugin.id);
+  const waiting =
+    plugin.status === "degraded" && plugin.context?.state === "waiting";
   const canOpenSettings =
-    plugin.status === "needs-configuration" && hasSettingsPage;
+    hasSettingsPage &&
+    (plugin.status === "needs-configuration" ||
+      (waiting && plugin.context?.missing.some(isMissingSetting) === true));
   const canReload =
     plugin.status === "error" ||
     plugin.status === "degraded" ||
@@ -666,7 +702,7 @@ function PluginRuntimeStatusAlert({
       tone={runtimeStatus.tone === "error" ? "destructive" : runtimeStatus.tone}
       icon={runtimeStatus.icon}
       title={runtimeStatus.label}
-      detail={canOpenSettings ? undefined : detail}
+      detail={canOpenSettings && !waiting ? undefined : detail}
       separator={plugin.status !== "degraded"}
       action={
         canOpenSettings || canReload ? (
@@ -784,9 +820,12 @@ export function PluginServices({ plugin }: { plugin: PluginListItem }) {
                   )}
                 >
                   <ResourceStatus tone={status.tone}>
-                    <span className={status.labelClassName}>
+                    <ActivityMotion
+                      motion="shine"
+                      active={status.shine === true}
+                    >
                       {status.label}
-                    </span>
+                    </ActivityMotion>
                   </ResourceStatus>
                 </td>
                 <th

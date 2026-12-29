@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
@@ -100,7 +101,9 @@ import { useComposerTextEffects } from "@/lib/composer-text-effects";
 import { useLatestRef } from "@bb/shared-ui/hooks/use-latest-ref";
 import {
   getPromptDraftAccessor,
+  insertDraftAttachment,
   sendPromptDraft,
+  type PromptDraftController,
 } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
 import { useThreadCreationOptions } from "@/hooks/useThreadCreationOptions";
@@ -113,6 +116,7 @@ import {
   useInlineQueuedMessageEditing,
   useQueuedMessageActions,
   type InlineQueuedMessageEditState,
+  type UnsavedEditReason,
 } from "@/components/thread/composer";
 import {
   useCreateThread,
@@ -125,10 +129,8 @@ import {
   useUnarchiveThread,
 } from "@/hooks/mutations/thread-state-mutations";
 import { orderPendingInteractions } from "@/hooks/queries/thread-queries";
-import {
-  useThreadQueuedMessages,
-  useThreadPromptHistory,
-} from "@/hooks/queries/thread-panel-queries";
+import { useThreadQueuedMessages } from "@/hooks/queries/thread-panel-queries";
+import { useThreadPromptHistory } from "@/hooks/queries/thread-detail-queries";
 import { useThreadDefaultExecutionOptions } from "@/hooks/queries/thread-default-execution-options-query";
 import {
   getMutationErrorMessage,
@@ -149,7 +151,6 @@ import {
 import {
   emptyPromptDraftState,
   promptDraftToInput,
-  type PromptDraftAttachment,
   type PromptDraftState,
 } from "@bb/client-core";
 import {
@@ -222,6 +223,7 @@ interface ThreadDetailPromptAreaProps {
   providerCommands: readonly ProviderCommand[] | null;
   sessionOptions: readonly ThreadTimelineSessionOption[] | null;
   modelFallback: ThreadTimelineModelFallback | null;
+  failedTurnNotice: ReactNode;
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
   childThreadsSection: ThreadPromptChildThreadsSection | null;
@@ -326,6 +328,13 @@ interface ThreadComposerSelectionState extends CommittedComposerState {
   changeServiceTier: (tier: ServiceTier | undefined) => void;
   changePermissionMode: (mode: PermissionMode) => void;
 }
+
+const UNSAVED_QUEUED_EDIT_DESCRIPTIONS: Record<UnsavedEditReason, string> = {
+  "changed-after-save": "The message was saved without your latest changes.",
+  "left-queue": "The message left the queue before the edit was saved.",
+  "not-saved":
+    "The edit was not saved. If the message is still queued, its original text will be sent.",
+};
 
 type InlineQueuedMessageEditSession = Pick<
   InlineQueuedMessageEditState,
@@ -511,6 +520,7 @@ export function ThreadDetailPromptArea({
   providerCommands,
   sessionOptions,
   modelFallback,
+  failedTurnNotice,
   activeWorkflows,
   activeBackgroundCommands,
   childThreadsSection,
@@ -567,13 +577,20 @@ export function ThreadDetailPromptArea({
   }, []);
   const sentMessageEditRef = useLatestRef(sentMessageEdit);
   const clearInlineAttachmentErrorRef = useRef<() => void>(() => {});
+  const sourceThreadDisplayTitle = getThreadDisplayTitle({
+    id: thread.id,
+    title: thread.title,
+    titleFallback: thread.titleFallback,
+  });
   const {
     inlineEditingQueuedMessage,
     inlineEditingQueuedMessageRef,
     commitInlineQueuedMessage,
     updateInlineQueuedMessage,
     dismissInlineQueuedMessageEditor,
+    closeInlineQueuedMessageEditor,
     abandonInlineQueuedMessageEdit,
+    settleInlineQueuedMessageSave,
     beginEditQueuedMessage,
     queuedMessageDraftSession,
   } = useInlineQueuedMessageEditing({
@@ -583,15 +600,16 @@ export function ThreadDetailPromptArea({
       clearInlineAttachmentErrorRef.current();
       setEditFocusNonce((nonce) => nonce + 1);
     },
-    onUnsavedEditLost: (draft) => {
+    onUnsavedEditLost: (draft, reason) => {
       getPromptDraftAccessor({
         kind: "thread",
         projectId,
         threadId: thread.id,
       }).restoreUnsent(draft);
-      appToast.warning("Your queued message edit is in the composer", {
-        description: "The message left the queue before the edit was saved.",
-      });
+      appToast.warning(
+        `Your queued message edit is in the composer of "${sourceThreadDisplayTitle}"`,
+        { description: UNSAVED_QUEUED_EDIT_DESCRIPTIONS[reason] },
+      );
     },
   });
   const inlineDraftSession = queuedMessageDraftSession;
@@ -636,17 +654,12 @@ export function ThreadDetailPromptArea({
     sentMessageEdit?.draft ?? null,
   );
   const updateSentMessageEditDraft = sentMessageEdit?.updateDraft;
-  const addSentMessageEditAttachment = useCallback(
-    (attachment: PromptDraftAttachment) => {
+  const addSentMessageEditAttachment = useCallback<
+    PromptDraftController["addAttachment"]
+  >(
+    (attachment, followingPaths) => {
       updateSentMessageEditDraft?.((current) =>
-        current.attachments.some(
-          (existing) => existing.path === attachment.path,
-        )
-          ? current
-          : {
-              ...current,
-              attachments: [...current.attachments, attachment],
-            },
+        insertDraftAttachment(current, attachment, followingPaths),
       );
     },
     [updateSentMessageEditDraft],
@@ -664,8 +677,7 @@ export function ThreadDetailPromptArea({
     inlinePendingUploads,
   } = useComposerAttachmentUploads({
     projectId,
-    draftStorageKey: promptDraft.storageKey,
-    addDraftAttachment: promptDraft.addAttachment,
+    promptDraft,
     inlineEditSessionId: inlineDraftSession?.editSessionId ?? null,
     inlineSessionRef: inlineDraftSessionRef,
   });
@@ -676,9 +688,9 @@ export function ThreadDetailPromptArea({
     pendingUploads: sentMessagePendingUploads,
   } = useDraftAttachmentUploads({
     projectId,
-    target: sentMessageEdit
+    draft: sentMessageEdit
       ? {
-          key: sentMessageEdit.operationId,
+          storageKey: sentMessageEdit.operationId,
           addAttachment: addSentMessageEditAttachment,
         }
       : null,
@@ -849,11 +861,6 @@ export function ThreadDetailPromptArea({
     },
     [fallbackIdentity, setSelectedModel],
   );
-  const sourceThreadDisplayTitle = getThreadDisplayTitle({
-    id: thread.id,
-    title: thread.title,
-    titleFallback: thread.titleFallback,
-  });
   const handoffSeed = useMemo<ThreadHandoffCreateSeed>(
     () => ({
       environmentId: thread.environmentId,
@@ -1134,8 +1141,8 @@ export function ThreadDetailPromptArea({
     onSendSuccess: () => setInlineAttachmentError(null),
     onSaveSuccess: () => setInlineAttachmentError(null),
     inlineEditingQueuedMessage,
-    dismissInlineQueuedMessageEditor,
     abandonInlineQueuedMessageEdit,
+    settleInlineQueuedMessageSave,
     activeComposerDraftInput: inlineComposerDraftInput,
   });
   const isQueueMutationPending =
@@ -1700,6 +1707,14 @@ export function ThreadDetailPromptArea({
     sentMessageEdit,
     sentMessageEditInput,
   ]);
+  const isPickerModelPending =
+    (isDefaultExecutionOptionsLoading &&
+      defaultExecutionOptions === undefined &&
+      !isFallbackModelActive &&
+      !isHandoffSelection &&
+      executionInputSources.model !== "explicit") ||
+    (!modelCatalogIsSettled &&
+      !modelOptions.some((option) => option.value === selectedModel));
   const bottomExecutionConfig = useMemo(
     () => ({
       providerRouting:
@@ -1713,13 +1728,14 @@ export function ThreadDetailPromptArea({
         hasMultiple: hasMultipleProviders,
       },
       model: {
-        active: effectiveSelectedModel
-          ? { model: effectiveSelectedModel }
-          : null,
-        selected: selectedModel,
+        active:
+          !isPickerModelPending && effectiveSelectedModel
+            ? { model: effectiveSelectedModel }
+            : null,
+        selected: isPickerModelPending ? "" : selectedModel,
         options: modelOptions,
         moreOptions: moreModelOptions,
-        isLoading: isLoadingModels,
+        isLoading: isPickerModelPending || isLoadingModels,
         loadFailed: modelLoadFailed,
         loadError: modelLoadError,
         onChange: handleModelChange,
@@ -1766,6 +1782,7 @@ export function ThreadDetailPromptArea({
       handleModelChange,
       handleProviderChange,
       isLoadingModels,
+      isPickerModelPending,
       modelLoadFailed,
       modelLoadError,
       modelOptions,
@@ -1803,6 +1820,7 @@ export function ThreadDetailPromptArea({
       ...compactExecutionConfig,
       model: {
         ...compactExecutionConfig.model,
+        isLoading: isLoadingModels,
         active: { model: inlineEditingQueuedMessage.model },
         selected: inlineEditingQueuedMessage.model,
         onChange: (model: string) =>
@@ -1846,6 +1864,7 @@ export function ThreadDetailPromptArea({
   }, [
     compactExecutionConfig,
     inlineEditingQueuedMessage,
+    isLoadingModels,
     resolveReasoningForModel,
     updateInlineQueuedMessage,
   ]);
@@ -2040,6 +2059,7 @@ export function ThreadDetailPromptArea({
     const inlineEditor: QueuedMessageInlineEditor = {
       queuedMessageId,
       queuedMessageIndex: inlineEditingQueuedMessage.queuedMessageIndex,
+      onCollapse: closeInlineQueuedMessageEditor,
       onDismiss: dismissInlineQueuedMessageEditor,
       content: buildInlineDraftComposer({
         attachments: {
@@ -2080,6 +2100,7 @@ export function ThreadDetailPromptArea({
     };
     return inlineEditor;
   }, [
+    closeInlineQueuedMessageEditor,
     compactPromptPlaceholder,
     composerId,
     dismissInlineQueuedMessageEditor,
@@ -2474,6 +2495,7 @@ export function ThreadDetailPromptArea({
     <FollowUpPromptBox
       id={composerId}
       attachments={bottomAttachmentsConfig}
+      leadingBanner={pendingInteractionNode ? null : failedTurnNotice}
       stack={pendingInteractionNode ? pendingInteractionStack : promptStack}
       pendingInteraction={pendingInteractionNode}
       activePromptMode={isHandoffSelection ? null : activePromptMode}

@@ -72,6 +72,7 @@ const STORY_PROVIDER_INFOS: ProviderInfo[] = STORY_PROVIDER_OPTIONS.map(
       supportsThreadRename: true,
       supportsServiceTier: STORY_SERVICE_TIER_SUPPORT[provider.value] ?? false,
       supportsNativeUserQuestion: true,
+      supportsSubagentMessaging: false,
       supportsFork: true,
       supportsSessionRewind: true,
       modelCatalogScope: "workspace",

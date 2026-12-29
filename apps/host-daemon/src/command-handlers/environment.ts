@@ -59,7 +59,7 @@ export async function provisionEnvironment(
       onProgress({
         type: "step",
         key: WORKSPACE_PROVISIONING_STEP_KEYS.workspacePath,
-        text: `Using workspace: ${entry.workspace.path}`,
+        text: `Using folder: ${entry.workspace.path}`,
         status: "completed",
         startedAt: Date.now(),
       });
@@ -106,6 +106,14 @@ export function cancelEnvironmentProvision(
   return options.runtimeManager.cancelEnvironmentProvision({
     environmentId: command.environmentId,
   });
+}
+
+export async function retireEnvironment(
+  command: CommandOf<"environment.retire">,
+  options: CommandDispatchOptions,
+): Promise<Record<string, never>> {
+  await options.runtimeManager.forgetEnvironment(command.environmentId);
+  return {};
 }
 
 function buildOnProgress(args: BuildOnProgressArgs): ProvisionProgressEmitter {

@@ -1,5 +1,10 @@
 import { atom } from "jotai";
-import { defaultAppSettings, defaultAppTheme } from "@bb/domain";
+import {
+  defaultAppSettings,
+  defaultAppTheme,
+  defaultExperiments,
+  graduatedExperiments,
+} from "@bb/domain";
 import type { WorkspaceOpenTarget } from "@bb/host-daemon-contract";
 import type { HostDaemonStatusSnapshot } from "./api-host-daemon";
 import type { SystemConfigResponse } from "@bb/server-contract";
@@ -35,16 +40,7 @@ const unavailableSystemConfig: SystemConfigResponse = {
   defaultKeybindings: [],
   keybindingOverrides: [],
   performanceDiagnosticsAvailable: false,
-  experiments: {
-    compactExpiredCache: false,
-    serverMove: false,
-    performanceDiagnostics: false,
-    pluginUpdates: false,
-    serverRoutes: false,
-    inlineVisEmbedAssets: false,
-    replyToThreads: false,
-    bbHarness: false,
-  },
+  experiments: { ...defaultExperiments, ...graduatedExperiments },
   requireSignIn: false,
   appearance: defaultAppTheme,
   customThemes: [],

@@ -1,8 +1,8 @@
 import { useMemo, type ReactNode } from "react";
-import {
-  type ExperimentalThreadContextSegmentInput,
-  type ExperimentalThreadContextSegmentProps,
-} from "@get-bb/plugin-sdk/app";
+import type {
+  ThreadContextSegmentInput,
+  ThreadContextSegmentProps,
+} from "@get-bb/plugin/ui";
 import { BranchPicker } from "@bb/shared-ui/branch-picker";
 import { Icon } from "@bb/shared-ui/icon";
 import { getMergeBaseBranchCandidateGroups } from "../merge-base-branch-candidates";
@@ -23,7 +23,9 @@ import { WorkspaceChangesList } from "../workspace-changes-list.js";
 import { useChangedFileActions } from "../changed-files.js";
 import { useMergeBase, type MergeBaseState } from "../merge-base.js";
 import {
+  useGitOtherRepoChanges,
   useGitStatus,
+  useGitStatusRows,
   useGitWorkspaces,
   useShowGitChanges,
 } from "../queries.js";
@@ -36,7 +38,9 @@ import {
   useWorktreeTallies,
   WorktreeIcon,
   WorktreeLabel,
+  spansMachines,
   WorktreeState,
+  worktreeChangeTally,
   worktreeTitle,
   type Worktree,
   type WorktreeTallies,
@@ -51,41 +55,37 @@ const BODY_ID = "thread-prompt-banner-git-body";
 
 type SegmentPart = "summary" | "action" | "details";
 
-interface WorktreeChanges {
-  environmentId: string;
-  section: WorkspaceChangedFilesSection<WorkspaceFileStatus>;
-}
-
-function useWorktreeChanges(
-  threadId: string,
-  enabled: boolean,
-): readonly WorktreeChanges[] {
+function useWorktreesHaveChanges(threadId: string, enabled: boolean): boolean {
   const environmentIds = useThreadWorktreeIds(threadId, enabled);
   const workspaces = useGitWorkspaces(environmentIds);
-  return useMemo(
-    () =>
-      environmentIds.flatMap((environmentId) => {
-        const section = selectWorkspaceChangedFilesSection(
-          workspaces.get(environmentId),
-        );
-        return section === null ? [] : [{ environmentId, section }];
-      }),
-    [environmentIds, workspaces],
+  const statusRows = useGitStatusRows(environmentIds);
+  const otherRepos = useGitOtherRepoChanges(
+    environmentIds.filter((environmentId) => {
+      const outcome = statusRows?.[environmentId]?.outcome;
+      return outcome === "available" || outcome === "not_applicable";
+    }),
+  );
+  return environmentIds.some(
+    (environmentId) =>
+      (worktreeChangeTally(
+        workspaces.get(environmentId),
+        otherRepos?.[environmentId]?.repos ?? null,
+      )?.filesCount ?? 0) > 0,
   );
 }
 
 export function useChangedFilesSegmentVisible({
   threadId,
   environment,
-}: ExperimentalThreadContextSegmentInput): boolean {
+}: ThreadContextSegmentInput): boolean {
   const show = useShowGitChanges();
   const environmentId = show ? (environment?.id ?? null) : null;
   const { workspace } = useGitStatus(environmentId);
-  const worktreeChanges = useWorktreeChanges(
+  const worktreesHaveChanges = useWorktreesHaveChanges(
     threadId,
     show && environment === null,
   );
-  if (environment === null) return worktreeChanges.length > 0;
+  if (environment === null) return worktreesHaveChanges;
   return (
     environmentId !== null &&
     selectWorkspaceChangedFilesSection(workspace) !== null
@@ -159,7 +159,7 @@ export function ChangedFilesSegmentView({
   action,
   onFileClick,
 }: Pick<
-  ExperimentalThreadContextSegmentProps,
+  ThreadContextSegmentProps,
   "segments" | "isExpanded" | "onToggle" | "toggleRef" | "collapseRef"
 > & {
   part: SegmentPart;
@@ -221,7 +221,7 @@ function SegmentContent({
   environmentId,
   onOpen,
   ...props
-}: ExperimentalThreadContextSegmentProps & {
+}: ThreadContextSegmentProps & {
   environmentId: string;
   part: SegmentPart;
   onOpen?: () => void;
@@ -275,7 +275,7 @@ function WorktreesSegmentView({
   part,
   worktrees,
   ...props
-}: ExperimentalThreadContextSegmentProps & {
+}: ThreadContextSegmentProps & {
   part: SegmentPart;
   worktrees: readonly Worktree[];
 }) {
@@ -352,7 +352,10 @@ function WorktreesSegmentView({
             >
               <WorktreeIcon worktree={worktree} />
               <span className="flex min-w-0 flex-1">
-                <WorktreeLabel worktree={worktree} />
+                <WorktreeLabel
+                  worktree={worktree}
+                  showMachine={spansMachines([...changed, ...paused])}
+                />
               </span>
               <WorktreeState
                 worktree={worktree}
@@ -376,7 +379,7 @@ function WorktreesSegmentView({
 function WorktreesSegmentContent({
   part,
   ...props
-}: ExperimentalThreadContextSegmentProps & { part: SegmentPart }) {
+}: ThreadContextSegmentProps & { part: SegmentPart }) {
   const show = useShowGitChanges();
   return (
     <ThreadWorktrees
@@ -390,9 +393,7 @@ function WorktreesSegmentContent({
 }
 
 export function changedFilesSegmentPart(part: SegmentPart) {
-  return function ChangedFilesSegmentPart(
-    props: ExperimentalThreadContextSegmentProps,
-  ) {
+  return function ChangedFilesSegmentPart(props: ThreadContextSegmentProps) {
     return props.environment === null ? (
       <WorktreesSegmentContent {...props} part={part} />
     ) : (

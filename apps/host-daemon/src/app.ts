@@ -64,6 +64,7 @@ import {
   disposeParcelWatcherBackend,
   type HostWatcher,
 } from "@bb/host-watcher";
+import { disposeFolderWalker } from "./folder-walker.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
 import {
   createMachineFactsReader,
@@ -158,6 +159,7 @@ interface CreateHostDaemonAppOptions {
   localApiConfig: HostDaemonLocalApiConfig | null;
   createRuntime?: RuntimeManagerOptions["createRuntime"];
   runtimeShellEnv?: AgentRuntimeOptions["shellEnv"];
+  localAccessToken?: AgentRuntimeOptions["localAccessToken"];
   runtimeShellEnvResolvedAtMs?: number;
   resolveRuntimeShellEnv?: () => Promise<
     NonNullable<AgentRuntimeOptions["shellEnv"]>
@@ -629,6 +631,7 @@ export async function createHostDaemonApp(
     hostWatcher: options.hostWatcher,
     logger: options.logger,
     shellEnv: options.runtimeShellEnv,
+    localAccessToken: options.localAccessToken,
     applyMachineEnvironment: (shell) =>
       machineEnvironment.shellEnvironment(shell),
     onEvent: ({ environmentId, event }) => {
@@ -987,6 +990,7 @@ export async function createHostDaemonApp(
         interactiveRequests: interactiveRequestRegistry.listOpenRequests(),
       }),
     getLoadedEnvironments: () => runtimeManager.listLoadedEnvironments(),
+    getRunningTerminalIds: () => terminalManager.listRunningTerminalIds(),
     onHostRpcRequest: async (message) => {
       const response = await router.handleOnlineRpcRequest(message);
       sendServerMessage(response);
@@ -1112,6 +1116,7 @@ export async function createHostDaemonApp(
       connectTunnel.shutdown();
       await watchManager.shutdown();
       disposeParcelWatcherBackend();
+      disposeFolderWalker();
       await terminalManager.shutdownAll();
       terminalManager.dispose();
       await cancelEnvironmentHooks(runtimeManager);

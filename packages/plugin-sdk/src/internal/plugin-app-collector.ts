@@ -1,3 +1,12 @@
+export { appRealtime } from "./channels.js";
+export { appActions, scopeAppActions } from "./app-actions.js";
+export { createClientRegistry } from "./client-services.js";
+export { parseGraphAppEntry, type GraphAppEntry } from "./graph-app.js";
+export type {
+  CollectedAppSlot,
+  AppSlotDeclaration,
+  CreateAppOutlet,
+} from "./app-slots.js";
 export {
   type ExperimentalSidebarFooterCommandKind,
   type ExperimentalSidebarFooterRuntimeSnapshot,
@@ -18,6 +27,7 @@ export {
   type LegacyThreadHeaderActionRegistration,
   type LegacyNavPanelRegistration,
   type CollectedSidebarNavigationRegistration,
+  type CollectedFileOpenerRegistration,
   type CollectedThreadContextCardSectionRegistration,
   type CollectedThreadContextItemBanner,
   type CollectedThreadContextItemCard,

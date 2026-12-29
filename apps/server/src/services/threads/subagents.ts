@@ -1,4 +1,4 @@
-import { encodeClientTurnRequestIdNumber } from "@bb/domain";
+import { encodeClientTurnRequestIdNumber, type Thread } from "@bb/domain";
 import type { AppDeps } from "../../types.js";
 import {
   buildExecutionOptions,
@@ -10,8 +10,6 @@ import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   runLiveHostCommand,
 } from "../hosts/live-command.js";
-
-type Thread = Parameters<typeof prepareTurnSubmitCommandPayload>[1]["thread"];
 
 let nextSubagentRequestId = 0;
 function nextRequestId() {
@@ -35,7 +33,7 @@ async function prepareSubagentRuntimeCommand(deps: AppDeps, thread: Thread) {
     execution,
     input: [],
     permissionEscalation: "deny",
-    target: { mode: "auto", expectedTurnId: null },
+    target: { mode: "auto", expectedTurnId: null, interrupt: false },
     thread,
   });
   return { environment, prepared };

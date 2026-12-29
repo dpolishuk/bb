@@ -1,4 +1,5 @@
 import {
+  bridgeMcpServerSchema,
   dynamicToolSchema,
   initializeParamsSchema,
   instructionModeValues,
@@ -20,7 +21,7 @@ import {
   providerMaintenanceParamsSchema,
   providerInstallationRunParamsSchema,
   providerInstallationStatusParamsSchema,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import { claudePermissionModeSchema } from "../interactive-contract.js";
 
@@ -66,6 +67,7 @@ export const claudeThreadStartParamsSchema = z.object({
   providerSubagentsEnabled: z.boolean().optional(),
   instructionMode: bridgeInstructionModeSchema,
   dynamicTools: z.array(dynamicToolSchema).optional(),
+  mcpServers: z.array(bridgeMcpServerSchema).optional(),
 });
 
 export const claudeThreadResumeParamsSchema =

@@ -100,7 +100,11 @@ function renderUnderThreadA(ui: React.ReactElement) {
     <Wrapper>
       <MemoryRouter>
         <ThreadProviderContext.Provider
-          value={{ providerId: "agent-a", pluginId: "plugin-a" }}
+          value={{
+            providerId: "agent-a",
+            pluginId: "plugin-a",
+            supportsSubagentMessaging: false,
+          }}
         >
           <PluginSlotMount
             pluginId="some-panel-plugin"

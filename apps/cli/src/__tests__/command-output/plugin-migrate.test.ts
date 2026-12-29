@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLUGIN_SDK_VERSION } from "@bb/domain";
+import { PLUGIN_API_VERSION, PLUGIN_SDK_VERSION } from "@bb/domain";
 import {
   collectLogPayloads,
   readlineMocks,
@@ -350,6 +350,49 @@ describe("legacy vendored SDK layout", () => {
   });
 });
 
+describe("bb plugin doctor", () => {
+  it("names missing entry files and a missing dependency, and changes nothing", async () => {
+    await writeManifest({
+      name: "bb-plugin-worker",
+      version: "1.0.0",
+      engines: { bbPluginSdk: ">=0.6.265" },
+      bb: {
+        name: "Worker",
+        description: "Worker plugin",
+        branding: { icon: "Zap" },
+        server: "server.ts",
+        host: "worker.ts",
+      },
+      devDependencies: { "@get-bb/plugin": PLUGIN_API_VERSION },
+    });
+    await writeFile(
+      join(rootDir, "worker.ts"),
+      'import { definePlugin } from "@get-bb/plugin/host";',
+    );
+    const before = await readFile(join(rootDir, "package.json"), "utf8");
+    await expect(
+      runCommand(["plugin", "doctor", rootDir, "--json"], register),
+    ).rejects.toThrow("process.exit:1");
+    const [payload] = collectLogPayloads(vi.mocked(console.log));
+    expect(JSON.parse(payload ?? "")).toMatchObject({
+      ok: false,
+      pluginPackage: PLUGIN_API_VERSION,
+      problems: [
+        expect.stringContaining("declare it in dependencies"),
+        expect.stringContaining("engines.bbPluginSdk"),
+        expect.stringContaining("bb.server"),
+      ],
+    });
+    expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(before);
+    await writeFile(join(rootDir, "server.ts"), "export default () => {};");
+    await runCommand(["plugin", "types", rootDir], register);
+    await runCommand(["plugin", "doctor", rootDir], register);
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
+      "No packaging problems found.",
+    );
+  });
+});
+
 describe("bb plugin types on a package-layout plugin", () => {
   async function writeHostPlugin(
     field: "dependencies" | "devDependencies",
@@ -532,7 +575,7 @@ describe("bb plugin types on a package-layout plugin", () => {
 
     expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(before);
     expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
-      `already pinned to ${PLUGIN_SDK_VERSION}`,
+      `host is ${PLUGIN_SDK_VERSION}. Already current`,
     );
   });
 });
