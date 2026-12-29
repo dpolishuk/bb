@@ -44,6 +44,7 @@ flowchart LR
     active -->|"run.succeeded<br/>stop.settled"| idle
     active -->|"run.failed ⟨notDeleted⟩"| error
     active -->|"stop.requested"| stopping
+    stopping -->|"stop.missed ⟨notArchived, notDeleted⟩"| active
     stopping -->|"stop.settled<br/>run.succeeded"| idle
     stopping -->|"run.failed ⟨notDeleted⟩"| error
     error -->|"run.preparing ⟨notArchived, notDeleted⟩"| starting
@@ -64,9 +65,9 @@ flowchart LR
     creating -->|"provision.requested"| provisioning
     creating -->|"provision.failed<br/>provision.cancelled"| error
     creating -->|"destroy.recorded"| destroyed
-    provisioning -->|"provision.succeeded<br/>provision.cancelled (workspace on disk)"| ready
+    provisioning -->|"provision.succeeded<br/>provision.cancelled (folder on disk)"| ready
     provisioning -->|"provision.failed"| error
-    provisioning -->|"provision.cancelled (no workspace)"| destroyed
+    provisioning -->|"provision.cancelled (no folder)"| destroyed
     ready -->|"provision.requested"| provisioning
     ready -->|"destroy.recorded"| destroyed
     error -->|"provision.requested"| provisioning

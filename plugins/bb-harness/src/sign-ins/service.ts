@@ -1,13 +1,7 @@
-import {
-  experimental_PluginRpcRefusal,
-  type BbPluginApi,
-} from "@get-bb/plugin-sdk";
+import { Refusal } from "@get-bb/plugin/server";
+import type { Implementation } from "@get-bb/plugin";
 import type { Provider } from "@earendil-works/pi-ai/models";
-import {
-  SIGN_INS_TAG,
-  signInsRpcContract,
-  type SignInProvider,
-} from "./contract.js";
+import type { SignInProvider, SignInsService } from "./contract.js";
 import {
   createSignInFlows,
   MAX_WAIT_MS,
@@ -20,6 +14,12 @@ import {
   nameOf,
   signInMethods,
 } from "./providers.js";
+import {
+  ACCOUNT_POOL_PROVIDERS,
+  accountPoolProviders,
+  type AccountPool,
+} from "./account-pool.js";
+import { accountLabel, providerOfAccount } from "./accounts.js";
 import { STAND_IN_ENV, standInProviders } from "./stand-in.js";
 import { createSignInStore, type SignInStore } from "./store.js";
 
@@ -28,6 +28,7 @@ export interface SignIns {
   readonly flows: SignInFlows;
   providers(): readonly Provider[];
   describe(provider: Provider): SignInProvider;
+  listed(): Promise<SignInProvider[]>;
   dispose(): void;
 }
 
@@ -35,7 +36,9 @@ export interface SignInsArgs {
   directory: string;
   agentName: string;
   log: (message: string, detail?: unknown) => void;
+  wrapProvider?: (provider: Provider) => Provider;
   standInUrl?: string | undefined;
+  accountPool?: AccountPool | undefined;
 }
 
 export function createSignIns(args: SignInsArgs): SignIns {
@@ -44,47 +47,84 @@ export function createSignIns(args: SignInsArgs): SignIns {
     log: args.log,
   });
   const standInUrl = args.standInUrl ?? process.env[STAND_IN_ENV];
+  const wrap = args.wrapProvider ?? ((provider: Provider) => provider);
   const offered: Provider[] = [
     ...(standInUrl === undefined || standInUrl === ""
       ? []
       : standInProviders(standInUrl)),
-    ...modelProviders(),
+    ...(args.accountPool === undefined
+      ? []
+      : accountPoolProviders(args.accountPool.ask).map(wrap)),
+    ...modelProviders().map(wrap),
   ];
   const providers = (): readonly Provider[] => offered;
+  const pooled = new Set<string>(ACCOUNT_POOL_PROVIDERS);
+  const single = (providerId: string): boolean => pooled.has(providerId);
   const flows = createSignInFlows({
     providers,
     store,
     agentName: args.agentName,
+    single,
   });
 
   function describe(provider: Provider): SignInProvider {
-    const record = store.records()[provider.id];
-    const handled =
-      record === undefined
-        ? undefined
-        : record.type === "oauth"
-          ? provider.auth.oauth
-          : provider.auth.apiKey;
+    const chosen = store.defaultAccount(provider.id);
+    const accounts = store.accounts(provider.id).map((account, index) => {
+      const handled =
+        account.type === "oauth" ? provider.auth.oauth : provider.auth.apiKey;
+      return {
+        id: account.id,
+        label: accountLabel(account.label, index),
+        isDefault: account.id === chosen,
+        kind:
+          account.type === "oauth"
+            ? ("subscription" as const)
+            : ("key" as const),
+        subscription:
+          account.type === "oauth" &&
+          provider.auth.oauth?.isSubscription === true,
+        at: account.at,
+        ...(account.expires === undefined
+          ? {}
+          : { expiresAt: account.expires }),
+        ...(account.ranOut === true ? { ranOut: true } : {}),
+        models: handled === undefined ? 0 : provider.getModels().length,
+      };
+    });
+    const first = accounts.find((account) => account.isDefault);
     return {
       id: provider.id,
       name: nameOf(provider),
       featured: isFeatured(provider),
       methods: signInMethods(provider),
       signIn:
-        record === undefined
+        first === undefined
           ? null
           : {
-              kind: record.type === "oauth" ? "subscription" : "key",
-              subscription:
-                record.type === "oauth" &&
-                provider.auth.oauth?.isSubscription === true,
-              at: record.at,
-              ...(record.expires === undefined
+              kind: first.kind,
+              subscription: first.subscription,
+              at: first.at,
+              ...(first.expiresAt === undefined
                 ? {}
-                : { expiresAt: record.expires }),
-              models: handled === undefined ? 0 : provider.getModels().length,
+                : { expiresAt: first.expiresAt }),
+              models: first.models,
             },
+      accounts,
+      multipleAccounts: !single(provider.id),
     };
+  }
+
+  async function listed(): Promise<SignInProvider[]> {
+    const poolOn =
+      (await args.accountPool?.present().catch(() => false)) === true;
+    return offered
+      .filter(
+        (provider) =>
+          poolOn ||
+          !pooled.has(provider.id) ||
+          store.accounts(provider.id).length > 0,
+      )
+      .map(describe);
   }
 
   return {
@@ -92,6 +132,7 @@ export function createSignIns(args: SignInsArgs): SignIns {
     flows,
     providers,
     describe,
+    listed,
     dispose() {
       flows.dispose();
     },
@@ -101,7 +142,7 @@ export function createSignIns(args: SignInsArgs): SignIns {
 function refusing<T>(work: () => Promise<T>): Promise<T> {
   return work().catch((error: unknown) => {
     if (error instanceof SignInError) {
-      throw new experimental_PluginRpcRefusal({
+      throw new Refusal({
         code: error.code,
         message: error.message,
       });
@@ -110,7 +151,9 @@ function refusing<T>(work: () => Promise<T>): Promise<T> {
   });
 }
 
-export function registerSignInsRpc(bb: BbPluginApi, signIns: SignIns): void {
+export function signInsService(
+  signIns: SignIns,
+): Implementation<typeof SignInsService> {
   const { flows, store } = signIns;
   const providerOf = (id: string): Provider => {
     const found = signIns.providers().find((provider) => provider.id === id);
@@ -122,31 +165,58 @@ export function registerSignInsRpc(bb: BbPluginApi, signIns: SignIns): void {
     }
     return found;
   };
-  store.onChange(() => {
-    bb.rpc.experimental_invalidate([SIGN_INS_TAG]);
-  });
-  bb.rpc.register(signInsRpcContract, {
-    "signIns.list": async () => ({
+  const accountOf = (from: Provider, account: string): string => {
+    if (
+      providerOfAccount(account) !== from.id ||
+      !store.accounts(from.id).some((kept) => kept.id === account)
+    ) {
+      throw new SignInError(
+        "not_found",
+        `That account of ${nameOf(from)} is no longer signed in.`,
+      );
+    }
+    return account;
+  };
+  return {
+    list: async () => ({
       holder: "server" as const,
-      providers: signIns.providers().map(signIns.describe),
+      providers: await signIns.listed(),
     }),
-    "signIns.start": ({ provider, kind }) =>
-      refusing(() => flows.start(provider, kind)),
-    "signIns.step": ({ id, rev, waitMs }) =>
+    start: ({ provider, kind, account, add }) =>
+      refusing(() => flows.start(provider, kind, account, add)),
+    step: ({ id, rev, waitMs }) =>
       refusing(() => flows.step(id, rev, waitMs ?? MAX_WAIT_MS)),
-    "signIns.answer": ({ id, promptId, value }) =>
+    answer: ({ id, promptId, value }) =>
       refusing(() => flows.answer(id, promptId, value)),
-    "signIns.cancel": ({ id }) => refusing(async () => flows.cancel(id)),
-    "signIns.setKey": ({ provider, key }) =>
+    cancel: ({ id }) => refusing(async () => flows.cancel(id)),
+    setKey: ({ provider, key, account, add }) =>
       refusing(async () => {
-        await flows.setKey(provider, key);
+        await flows.setKey(provider, key, account, add);
         return signIns.describe(providerOf(provider));
       }),
-    "signIns.signOut": ({ provider }) =>
+    signOut: ({ provider, account }) =>
       refusing(async () => {
         const from = providerOf(provider);
-        await store.delete(from.id);
+        const leaving =
+          account === undefined
+            ? store.accounts(from.id).map((kept) => kept.id)
+            : [accountOf(from, account)];
+        for (const id of leaving) {
+          await store.delete(id);
+        }
         return signIns.describe(from);
       }),
-  });
+    rename: ({ provider, account, label }) =>
+      refusing(async () => {
+        const from = providerOf(provider);
+        await store.rename(accountOf(from, account), label);
+        return signIns.describe(from);
+      }),
+    setDefault: ({ provider, account }) =>
+      refusing(async () => {
+        const from = providerOf(provider);
+        await store.setDefault(accountOf(from, account));
+        return signIns.describe(from);
+      }),
+  };
 }

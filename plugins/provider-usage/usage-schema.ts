@@ -1,4 +1,4 @@
-import { z } from "zod/mini";
+import { z } from "zod";
 
 const nonemptyStringSchema = z.string().check(z.minLength(1));
 const costSchema = z.strictObject({
@@ -58,11 +58,6 @@ export const usageMachineSchema = z.strictObject({
 
 export const usageSnapshotSchema = z.strictObject({
   machines: z.array(usageMachineSchema),
-});
-
-export const usageRpcSuccessSchema = z.strictObject({
-  ok: z.literal(true),
-  result: usageSnapshotSchema,
 });
 
 export type ProviderUsage = z.infer<typeof providerUsageSchema>;

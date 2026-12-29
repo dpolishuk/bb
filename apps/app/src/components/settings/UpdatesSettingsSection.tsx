@@ -12,8 +12,15 @@ import type { ProviderInfo } from "@bb/domain";
 import type {
   SystemAppUpdateResult,
   SystemAppUpdateStatus,
+  SystemMobileAppReleasesResponse,
   SystemVersionResponse,
 } from "@bb/server-contract";
+import { MobilePlatformIcon } from "@bb/shared-ui/mobile-platform-icon";
+import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  RECOMMENDED_MOBILE_APP,
+  type MobileAppInstall,
+} from "@/lib/native-shell/mobile-app-update";
 import {
   RETRY_ACTION_ICON,
   UPDATE_ACTION_ICON,
@@ -21,6 +28,7 @@ import {
   type UpdateState,
 } from "@bb/domain/update-state";
 import { Button, type ButtonProps } from "@bb/shared-ui/button";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { persistentHostIconName } from "@/lib/host-display";
 import { cn } from "@bb/shared-ui/lib/utils";
@@ -43,8 +51,8 @@ import {
   type ProviderCliIssue,
   type ProviderCliStatusEntry,
 } from "@/components/provider-cli/provider-cli-install";
+import { openProviderCliInstallLog } from "@/components/provider-cli/provider-cli-install-log";
 import {
-  openProviderCliInstallLog,
   PROVIDER_CLI_FAILURE_SUMMARIES,
   providerCliJobKey,
   type ProviderCliInstallFailure,
@@ -90,7 +98,7 @@ import {
   type UpdateInventoryPlugin,
   type UpdateInventoryPlugins,
 } from "@/hooks/useUpdateInventory";
-import { usePluginUpdateCheck } from "@/hooks/queries/plugin-catalog-queries";
+import { usePluginUpdateCheck } from "@/hooks/queries/plugin-management-queries";
 import { Link } from "react-router-dom";
 import { getPluginDetailRoutePath } from "@/lib/route-paths";
 import {
@@ -111,6 +119,7 @@ import {
   useSystemConfig,
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
+import { useMobileAppReleases } from "@/hooks/queries/system-settings-queries";
 import { sdk } from "@/lib/sdk";
 import {
   isReleaseVersion,
@@ -118,7 +127,7 @@ import {
   resolveReleaseUpdateVersion,
   resolveSourceUpdateNotes,
   type ReleaseVersionInput,
-} from "./release-notes-model";
+} from "@/components/app-update/release-notes-model";
 import { recordReleaseNotesOpened } from "./release-notes";
 import { ReleaseNotesPanel } from "./ReleaseNotesPanel";
 
@@ -179,10 +188,12 @@ export function UpdateActionButton({
       onClick={onClick}
     >
       {iconPosition === "end" ? visibleLabel : null}
-      <Icon
+      <ActivityMotion
+        motion="spin"
+        active={loading}
+        icon={loading ? "Spinner" : icon}
+        iconClassName="size-3.5"
         aria-hidden
-        name={loading ? "Spinner" : icon}
-        className={cn("size-3.5", loading && "animate-spin")}
       />
       {iconPosition === "start" ? visibleLabel : null}
     </Button>
@@ -191,22 +202,51 @@ export function UpdateActionButton({
 
 function UpdatesRow({
   leading,
+  name,
   children,
   actions,
+  note = null,
 }: {
   leading: ReactNode;
+  name: string;
   children: ReactNode;
   actions: ReactNode;
+  note?: ReactNode;
 }) {
   return (
-    <div className="@container/update-row flex min-w-0 flex-wrap items-start gap-3 px-4 py-3.5 text-sm">
-      <span className="flex min-w-48 flex-1 basis-0 items-start gap-3">
-        <span className="flex h-5 w-6 shrink-0 items-center justify-center">
-          {leading}
+    <div className="@container/update-row min-w-0 px-4 py-3.5 text-sm">
+      <div className="grid grid-cols-[1.5rem_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2">
+        <span className="flex h-5 items-center justify-center">{leading}</span>
+        <span
+          className={cn(
+            "min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1",
+            note === null
+              ? "contents @min-[32rem]/update-row:flex"
+              : "col-start-2 -col-end-1 flex @min-[24rem]/update-row:col-end-3",
+          )}
+        >
+          <span className="shrink-0 truncate text-sm font-medium text-foreground @min-[32rem]/update-row:w-16">
+            {name}
+          </span>
+          <span className="col-start-2 -col-end-1 min-w-0 @min-[32rem]/update-row:flex-1">
+            {children}
+          </span>
+          {note === null ? null : (
+            <span className="basis-full text-xs leading-snug text-muted-foreground">
+              {note}
+            </span>
+          )}
         </span>
-        {children}
-      </span>
-      {actions}
+        <span
+          className={cn(
+            "col-start-3 row-start-1 flex",
+            note !== null &&
+              "@max-[24rem]/update-row:col-start-2 @max-[24rem]/update-row:-col-end-1 @max-[24rem]/update-row:row-auto @max-[24rem]/update-row:mt-1 @max-[24rem]/update-row:*:ml-0",
+          )}
+        >
+          {actions}
+        </span>
+      </div>
     </div>
   );
 }
@@ -224,12 +264,14 @@ function RowVersions({
   return (
     <span
       data-version-metadata
-      className="min-w-0 shrink text-2xs break-words text-muted-foreground"
+      className="min-w-0 shrink text-xs text-balance break-words text-muted-foreground tabular-nums"
     >
       {current}
       {latest !== null && latest !== current ? (
         <>
-          <span className="px-1">→</span>
+          <wbr />
+          <span className="px-1 text-subtle-foreground/70">→</span>
+          <wbr />
           <span className="font-semibold text-version-upgrade">{latest}</span>
         </>
       ) : null}
@@ -237,14 +279,12 @@ function RowVersions({
   );
 }
 
-function RowName({
-  name,
+function RowMetadata({
   detail,
   current,
   latest,
   trailing = null,
 }: {
-  name: string;
   detail?: ReactNode;
   current: string | null;
   latest: string | null;
@@ -252,15 +292,8 @@ function RowName({
 }) {
   return (
     <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
-      <span className="shrink-0 truncate text-sm font-medium text-foreground @min-[28rem]/update-row:w-16">
-        {name}
-      </span>
-      {current === null && trailing === null ? null : (
-        <span className="inline-flex min-w-0 flex-wrap items-baseline gap-x-2">
-          <RowVersions current={current} latest={latest} />
-          {trailing}
-        </span>
-      )}
+      <RowVersions current={current} latest={latest} />
+      {trailing}
       {detail}
     </span>
   );
@@ -280,7 +313,12 @@ function RowStateCaption({
   children: ReactNode;
 }) {
   return (
-    <span className={cn("min-w-0 text-2xs break-words", stateTextClass(state))}>
+    <span
+      className={cn(
+        "min-w-0 text-xs text-balance break-words",
+        stateTextClass(state),
+      )}
+    >
       {children}
     </span>
   );
@@ -382,7 +420,12 @@ function RowStateControl({
           onClick={onClick}
         >
           {loading ? (
-            <Icon aria-hidden name="Loading" className="size-3 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Loading"
+              iconClassName="size-3"
+              aria-hidden
+            />
           ) : (
             buttonLeading
           )}
@@ -417,12 +460,13 @@ function RowStateControl({
       data-update-state={state}
       className="flex size-7 shrink-0 items-center justify-center"
     >
-      <Icon
+      <ActivityMotion
+        motion="spin"
+        active={spin}
         aria-hidden
-        name={icon}
-        className={cn(
+        icon={icon}
+        iconClassName={cn(
           "size-4",
-          spin && "animate-spin",
           presentation.tone === "muted" &&
             (state === "up-to-date" ? "text-input" : "text-subtle-foreground"),
           presentation.tone === "error" && "text-destructive",
@@ -493,7 +537,7 @@ function ReleaseNotesToggleButton({
       aria-expanded={expanded}
       aria-controls={expanded ? panelId : undefined}
       aria-label={`Changelog for bb ${version}`}
-      className="inline-flex w-fit shrink-0 cursor-pointer items-center gap-0.5 rounded-sm text-2xs text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none aria-expanded:text-foreground"
+      className="inline-flex w-fit shrink-0 cursor-pointer items-center gap-0.5 rounded-sm text-xs text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none aria-expanded:text-foreground"
       onClick={onToggle}
     >
       Changelog
@@ -542,8 +586,9 @@ export function BbAppUpdateRows({
         onClick={onRetryAppCheck}
       />
     );
-  const row: BbAppRowRenderer = (name, indicator, caption, description) => (
+  const row: BbAppRowRenderer = (metadata, indicator, caption, description) => (
     <UpdatesRow
+      name={rowName}
       leading={
         <span data-bb-update-role="app" aria-hidden>
           <BbLogo className="size-4 -translate-y-px" />
@@ -551,9 +596,9 @@ export function BbAppUpdateRows({
       }
       actions={<RowActions>{indicator}</RowActions>}
     >
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="flex min-w-0 flex-col gap-1 @min-[28rem]/update-row:flex-row @min-[28rem]/update-row:flex-wrap @min-[28rem]/update-row:items-baseline @min-[28rem]/update-row:gap-x-2">
-          {name}
+      <span className="flex min-w-0 flex-col">
+        <span className="flex min-w-0 flex-col gap-1 @min-[32rem]/update-row:flex-row @min-[32rem]/update-row:flex-wrap @min-[32rem]/update-row:items-baseline @min-[32rem]/update-row:gap-x-2">
+          {metadata}
           {caption}
         </span>
         {description === undefined ? null : (
@@ -566,12 +611,7 @@ export function BbAppUpdateRows({
   );
   if (isDesktop && desktopInfo === null) {
     return row(
-      <RowName
-        name={rowName}
-        current={null}
-        latest={null}
-        trailing={notesLink}
-      />,
+      <RowMetadata current={null} latest={null} trailing={notesLink} />,
       <RowStateControl live state="in-progress" />,
     );
   }
@@ -580,9 +620,8 @@ export function BbAppUpdateRows({
     const pendingVersion =
       desktopInfo.pendingVersion ?? desktopInfo.latestVersion;
     const latest = desktopInfo.updateAvailable ? pendingVersion : null;
-    const name = (
-      <RowName
-        name={rowName}
+    const metadata = (
+      <RowMetadata
         current={desktopInfo.version}
         latest={latest}
         trailing={notesLink}
@@ -591,10 +630,9 @@ export function BbAppUpdateRows({
 
     if (desktopInfo.updateDownloaded) {
       return row(
-        name,
+        metadata,
         <RowStateControl
           state="restart-required"
-          buttonLeading={<BbLogo className="size-3" />}
           buttonLabel="Relaunch"
           actionLabel="Relaunch bb to finish updating"
           onClick={() => onRelaunchDesktop?.()}
@@ -602,11 +640,11 @@ export function BbAppUpdateRows({
       );
     }
     if (desktopInfo.downloadState === "downloading") {
-      return row(name, <RowStateControl live state="in-progress" />);
+      return row(metadata, <RowStateControl live state="in-progress" />);
     }
     if (desktopInfo.downloadState === "failed") {
       return row(
-        name,
+        metadata,
         <RowStateControl
           state="failed"
           actionIcon={RETRY_ACTION_ICON as IconName}
@@ -618,13 +656,13 @@ export function BbAppUpdateRows({
       );
     }
     if (desktopInfo.updateAvailable) {
-      return row(name, <RowStateControl state="update-available" />);
+      return row(metadata, <RowStateControl state="update-available" />);
     }
     if (desktopInfo.latestVersion === null) {
       const checkDesktop = onRetryAppCheck ?? onRetryDesktop;
       const unchecked = desktopInfo.lastCheckedAt === null;
       return row(
-        name,
+        metadata,
         checkDesktop === null ? (
           isChecking ? (
             settledStatus
@@ -650,7 +688,7 @@ export function BbAppUpdateRows({
             : "Couldn't determine the latest desktop release.",
       );
     }
-    return row(name, settledStatus);
+    return row(metadata, settledStatus);
   }
 
   if (
@@ -660,7 +698,6 @@ export function BbAppUpdateRows({
   ) {
     return (
       <InAppUpdateRow
-        name={rowName}
         installKind={systemVersion?.installKind ?? null}
         status={appUpdate}
         applyPending={applyPending}
@@ -678,22 +715,16 @@ export function BbAppUpdateRows({
 
   if (systemVersion === undefined) {
     return row(
-      <RowName
-        name={rowName}
-        current={null}
-        latest={null}
-        trailing={notesLink}
-      />,
+      <RowMetadata current={null} latest={null} trailing={notesLink} />,
       <RowStateControl state="in-progress" />,
     );
   }
 
   if (systemVersion.installKind === "source") {
     return row(
-      <RowName
-        name={rowName}
+      <RowMetadata
         detail={
-          <span className="shrink-0 text-2xs text-muted-foreground">
+          <span className="shrink-0 text-xs text-muted-foreground">
             Source checkout
           </span>
         }
@@ -712,12 +743,11 @@ export function BbAppUpdateRows({
   const desktopHostedServer =
     systemVersion.installKind === "desktop" ||
     (appUpdate !== undefined && isDesktopOwnedServer(appUpdate));
-  const name = (
-    <RowName
-      name={rowName}
+  const metadata = (
+    <RowMetadata
       detail={
         systemVersion.updateAvailable && !desktopHostedServer ? (
-          <span className="hidden truncate font-mono text-2xs text-muted-foreground sm:inline">
+          <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline">
             {systemVersion.upgradeCommand}
           </span>
         ) : undefined
@@ -732,10 +762,10 @@ export function BbAppUpdateRows({
 
   if (systemVersion.updateAvailable) {
     if (desktopHostedServer) {
-      return row(name, <RowStateControl state="update-available" />);
+      return row(metadata, <RowStateControl state="update-available" />);
     }
     return row(
-      name,
+      metadata,
       <RowStateControl
         state="update-available"
         actionIcon="Copy"
@@ -753,7 +783,7 @@ export function BbAppUpdateRows({
 
   if (systemVersion.latestVersion === null) {
     return row(
-      name,
+      metadata,
       unavailableCheckControl,
       undefined,
       isChecking
@@ -761,7 +791,7 @@ export function BbAppUpdateRows({
         : "Couldn't check npm for a newer release.",
     );
   }
-  return row(name, settledStatus);
+  return row(metadata, settledStatus);
 }
 
 function ScheduledUpdateSplitButton({
@@ -796,14 +826,13 @@ function ScheduledUpdateSplitButton({
 }
 
 type BbAppRowRenderer = (
-  name: ReactNode,
+  metadata: ReactNode,
   indicator: ReactNode,
   caption?: ReactNode,
   description?: ReactNode,
 ) => ReactNode;
 
 function InAppUpdateRow({
-  name: rowName,
   status,
   installKind,
   applyPending,
@@ -816,7 +845,6 @@ function InAppUpdateRow({
   onCancelScheduled,
   onShowResult,
 }: {
-  name: string;
   status: SystemAppUpdateStatus;
   installKind: SystemVersionResponse["installKind"];
   applyPending: boolean;
@@ -830,12 +858,11 @@ function InAppUpdateRow({
   onShowResult: ((result: SystemAppUpdateResult) => void) | null;
 }) {
   const available = status.available;
-  const name = (
-    <RowName
-      name={rowName}
+  const metadata = (
+    <RowMetadata
       detail={
         installKind === "source" ? (
-          <span className="shrink-0 text-2xs text-muted-foreground">
+          <span className="shrink-0 text-xs text-muted-foreground">
             Source checkout
           </span>
         ) : undefined
@@ -848,21 +875,21 @@ function InAppUpdateRow({
   const activity = status.activity;
   if (activity.phase === "preparing") {
     return row(
-      name,
+      metadata,
       <RowStateControl live state="in-progress" />,
       <RowStateCaption state="in-progress">{activity.step}</RowStateCaption>,
     );
   }
   if (activity.phase === "restarting") {
     return row(
-      name,
+      metadata,
       <RowStateControl live state="in-progress" />,
       <RowStateCaption state="in-progress">Restarting</RowStateCaption>,
     );
   }
   if (status.scheduled != null) {
     return row(
-      name,
+      metadata,
       onCancelScheduled === null || onApply === null ? null : (
         <ScheduledUpdateSplitButton
           updateNowPending={applyPending}
@@ -889,6 +916,9 @@ function InAppUpdateRow({
     available === null || status.blocked !== null || onApply === null ? null : (
       <RowStateControl
         state={failure === null ? "update-available" : "failed"}
+        buttonLeading={
+          <Icon aria-hidden name={UPDATE_ACTION_ICON} className="size-3" />
+        }
         buttonLabel={failure === null ? "Update" : undefined}
         actionIcon={
           failure === null ? undefined : (RETRY_ACTION_ICON as IconName)
@@ -901,7 +931,7 @@ function InAppUpdateRow({
     );
   if (failure !== null) {
     return row(
-      name,
+      metadata,
       updateButton,
       <FailureIndicator
         reason="Last update failed"
@@ -913,7 +943,7 @@ function InAppUpdateRow({
   }
   if (status.blocked !== null) {
     return row(
-      name,
+      metadata,
       ((status.support.kind === "supported" && status.support.mode === "npm") ||
         status.desktopUpdateSupported === true) &&
         status.blocked.reason === "fetch-failed"
@@ -933,7 +963,7 @@ function InAppUpdateRow({
         : null,
     ].filter((caption) => caption !== null);
     return row(
-      name,
+      metadata,
       updateButton,
       captions.length === 0 ? undefined : (
         <RowStateCaption state="update-available">
@@ -943,7 +973,7 @@ function InAppUpdateRow({
     );
   }
   return row(
-    name,
+    metadata,
     available === null ? (
       settledStatus
     ) : (
@@ -1164,9 +1194,10 @@ function ProviderAvatar({
             className={cn("size-3.5", manual && "opacity-60")}
           />
           {item.activity === "running" ? (
-            <span
+            <ActivityMotion
+              motion="spin"
               aria-hidden
-              className="absolute -inset-0.5 animate-spin rounded-full border-2 border-transparent border-t-foreground motion-reduce:animate-none"
+              className="absolute -inset-0.5 rounded-full border-2 border-transparent border-t-foreground"
             />
           ) : null}
           {item.failure !== null ? (
@@ -1210,12 +1241,12 @@ function ProviderDetailRow({
   return (
     <div
       data-provider-row={item.provider}
-      className="grid min-h-8 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-2.5 text-sm"
+      className="grid min-h-8 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5 py-1.5 text-sm"
     >
       <span
         data-provider-icon={item.provider}
         aria-hidden
-        className="flex size-3.5 shrink-0 items-center justify-center"
+        className="flex h-5 w-3.5 shrink-0 items-center justify-center"
       >
         <ProviderIcon
           providerKind="agent"
@@ -1232,7 +1263,7 @@ function ProviderDetailRow({
           latest={issue !== null ? status.latestVersion : null}
         />
       </span>
-      <span className="flex shrink-0 items-center justify-end gap-1.5">
+      <span className="flex h-5 shrink-0 items-center justify-end gap-1.5">
         {state === "update-manually" ? (
           <span className="text-xs text-subtle-foreground">
             {UPDATE_STATE_PRESENTATION["update-manually"].label}
@@ -1440,11 +1471,11 @@ export function MachineUpdateRow({
     <div data-updates-machine={host.id}>
       <div
         className={cn(
-          "relative grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-2 text-sm",
+          "relative grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3.5 text-sm",
           expandable && "hover:bg-state-hover",
         )}
       >
-        <span className="flex min-w-0 items-center gap-3">
+        <span className="flex min-w-0 items-start gap-3">
           <span className="flex h-5 w-6 shrink-0 items-center justify-center">
             <Icon
               aria-hidden
@@ -1452,7 +1483,7 @@ export function MachineUpdateRow({
               className="size-4 text-muted-foreground"
             />
           </span>
-          <span className="flex min-w-0 items-baseline gap-2">
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
             {expandable ? (
               <button
                 type="button"
@@ -1479,7 +1510,7 @@ export function MachineUpdateRow({
             ))}
           </span>
         </span>
-        <span className="relative z-10 flex min-w-0 items-center justify-end gap-2">
+        <span className="relative z-10 flex h-5 min-w-0 items-center justify-end gap-2">
           <MachineRowNote
             machine={machine}
             daemon={daemon}
@@ -1592,12 +1623,88 @@ export function UpdatePreferencesSection({
   );
 }
 
+export function MobileAppUpdateRow({
+  install,
+  androidRelease,
+  checkingAndroidRelease,
+}: {
+  install: MobileAppInstall;
+  androidRelease: SystemMobileAppReleasesResponse["android"];
+  checkingAndroidRelease: boolean;
+}) {
+  const newerAndroidBuild =
+    install.platform === "android" &&
+    androidRelease !== null &&
+    install.androidVersionCode !== null &&
+    install.androidVersionCode < androidRelease.versionCode
+      ? `build ${String(androidRelease.versionCode)}`
+      : null;
+  const openDownload = () => openUrlInExternalBrowser(install.downloadUrl);
+  return (
+    <div data-updates-domain="mobile-app">
+      <UpdatesRow
+        name="Mobile"
+        note={
+          install.updateNeeded
+            ? `${RECOMMENDED_MOBILE_APP.updateReason} ${RECOMMENDED_MOBILE_APP.updateBenefit}`
+            : install.platform === "ios"
+              ? "TestFlight installs new versions of the bb app."
+              : null
+        }
+        leading={
+          <span data-bb-update-role="mobile-app" aria-hidden>
+            <MobilePlatformIcon platform={install.platform} />
+          </span>
+        }
+        actions={
+          <RowActions>
+            {install.updateNeeded ? (
+              <RowStateControl
+                state="update-available"
+                buttonLabel="Get the latest app"
+                actionLabel="Open the bb app download"
+                onClick={openDownload}
+              />
+            ) : newerAndroidBuild !== null ? (
+              <RowStateControl
+                state="update-available"
+                actionIcon="Download"
+                actionLabel="Download the latest Android app"
+                actionTooltip="Download"
+                onClick={openDownload}
+              />
+            ) : install.platform === "ios" ? (
+              <UpdateActionButton
+                label="Open the bb app in TestFlight"
+                icon="ExternalLink"
+                iconPosition="end"
+                visibleLabel="Open TestFlight"
+                className="-ml-2.5 @min-[24rem]/update-row:ml-0"
+                onClick={openDownload}
+              />
+            ) : checkingAndroidRelease ? (
+              <RowStateControl live state="in-progress" />
+            ) : androidRelease === null ||
+              install.androidVersionCode === null ? (
+              <RowStateControl state="latest-unknown" />
+            ) : (
+              <RowStateControl state="up-to-date" />
+            )}
+          </RowActions>
+        }
+      >
+        <RowMetadata current={install.label} latest={newerAndroidBuild} />
+      </UpdatesRow>
+    </div>
+  );
+}
+
 export function BbUpdatesCard({ children }: { children: ReactNode }) {
   return (
     <section aria-label="bb" data-updates-domain="bb">
-      <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <SettingsSection title="bb" bodyClassName="overflow-hidden p-0">
         <div className="divide-y divide-border">{children}</div>
-      </div>
+      </SettingsSection>
     </section>
   );
 }
@@ -1660,7 +1767,12 @@ function BulkUpdateProgress({ remainingJobs }: { remainingJobs: number }) {
       data-updates-progress
       className="flex h-7 items-center gap-1.5 text-xs text-subtle-foreground"
     >
-      <Icon aria-hidden name="Loading" className="size-3.5 animate-spin" />
+      <ActivityMotion
+        motion="spin"
+        icon="Loading"
+        iconClassName="size-3.5"
+        aria-hidden
+      />
       {batch.total > 1 && batch.remaining === remainingJobs
         ? `Updating ${batch.total - remainingJobs + 1} of ${batch.total}`
         : "Updating"}
@@ -1775,13 +1887,13 @@ export function ProviderCliUpdatesSection({
             className="flex min-h-12 items-center gap-3 px-4 py-2 text-sm text-muted-foreground"
           >
             <span className="flex h-5 w-6 shrink-0 items-center justify-center">
-              <Icon
+              <ActivityMotion
+                motion="spin"
+                active={summary.checking}
+                icon={summary.checking ? "Loading" : "CircleCheck"}
+                className="text-input"
+                iconClassName="size-4"
                 aria-hidden
-                name={summary.checking ? "Loading" : "CircleCheck"}
-                className={cn(
-                  "size-4 text-input",
-                  summary.checking && "animate-spin",
-                )}
               />
             </span>
             {summary.message}
@@ -1879,11 +1991,11 @@ function PluginUpdateRow({
   const { plugin } = item;
   const name = pluginDisplayName(item);
   const failure =
-    item.kind === "update" ? plugin.updateState.lastFailure : null;
+    item.kind === "update" ? (plugin.update.lastFailure ?? null) : null;
   return (
     <div
       data-plugin-update-row={plugin.id}
-      className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-2 text-sm"
+      className="grid min-h-12 min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-3 px-4 py-3.5 text-sm"
     >
       <Link
         to={getPluginDetailRoutePath({
@@ -1896,7 +2008,7 @@ function PluginUpdateRow({
           <PluginIcon
             pluginId={plugin.id}
             icon={plugin.icon}
-            compactIconUrl={plugin.compactIconUrl}
+            compactIconUrl={plugin.iconUrl}
             className="size-4 text-muted-foreground"
           />
         </span>
@@ -1909,7 +2021,7 @@ function PluginUpdateRow({
             latest={item.kind === "update" ? item.version : null}
           />
           {item.kind === "blocked" ? (
-            <span className="basis-full text-2xs break-words text-subtle-foreground">
+            <span className="basis-full text-xs break-words text-subtle-foreground">
               {blockedPluginReason(item)}
             </span>
           ) : null}
@@ -1919,7 +2031,7 @@ function PluginUpdateRow({
         {updating ? (
           <RowStateControl live state="in-progress" />
         ) : item.kind === "blocked" ? (
-          <span className="text-2xs font-semibold text-subtle-foreground">
+          <span className="text-xs font-semibold text-subtle-foreground">
             Blocked
           </span>
         ) : failure !== null ? (
@@ -2006,10 +2118,13 @@ export function PluginUpdatesSection({
             className="flex min-h-12 items-center gap-3 px-4 py-2 text-sm text-muted-foreground"
           >
             <span className="flex h-5 w-6 shrink-0 items-center justify-center">
-              <Icon
+              <ActivityMotion
+                motion="spin"
+                active={checking}
+                icon={checking ? "Loading" : "CircleCheck"}
+                className="text-input"
+                iconClassName="size-4"
                 aria-hidden
-                name={checking ? "Loading" : "CircleCheck"}
-                className={cn("size-4 text-input", checking && "animate-spin")}
               />
             </span>
             {checking
@@ -2110,6 +2225,9 @@ export function UpdatesSettingsSection() {
   const appUpdate = appUpdateStatus.data;
   const [openReleaseNotes, setOpenReleaseNotes] =
     useState<ReleaseNotesRow | null>(null);
+  const mobileAppReleases = useMobileAppReleases({
+    enabled: inventory.mobileApp?.platform === "android",
+  });
   const pluginUpdateCheck = usePluginUpdateCheck(null, {
     enabled: inventory.plugins !== null,
   });
@@ -2331,6 +2449,13 @@ export function UpdatesSettingsSection() {
         ) : null}
         {serverAppRow}
         {releaseNotesPanel("server")}
+        {inventory.mobileApp === null ? null : (
+          <MobileAppUpdateRow
+            install={inventory.mobileApp}
+            androidRelease={mobileAppReleases.data?.android ?? null}
+            checkingAndroidRelease={mobileAppReleases.isLoading}
+          />
+        )}
       </BbUpdatesCard>
 
       <ProviderCliUpdatesSection

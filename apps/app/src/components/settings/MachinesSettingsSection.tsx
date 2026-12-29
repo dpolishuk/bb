@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { SettingsPage } from "@/components/settings/SettingsPage";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { Host, PermissionMode } from "@bb/domain";
 import type { SystemMachineProvider } from "@bb/server-contract";
@@ -41,6 +42,7 @@ import {
 } from "@/hooks/mutations/host-mutations";
 import { useHosts } from "@/hooks/queries/host-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
+import { useManagedHostIds } from "@/hooks/queries/people-queries";
 import { useServerMoveStatus } from "@/hooks/queries/server-move-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
@@ -48,7 +50,8 @@ import { machineAttentionIssue } from "@/hooks/useMachineAttention";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
+import { SettingsInfoNote } from "./SettingsInfoNote";
 
 const PERMISSION_MODE_PRESENTATION: Record<
   PermissionMode,
@@ -86,6 +89,7 @@ interface MachineRowProps {
   lifecycleActionPending: boolean;
   retryUpdatePending: boolean;
   machineProvider: SystemMachineProvider | null;
+  canManage?: boolean;
 }
 
 export function MachineRowContent({
@@ -109,12 +113,27 @@ export function MachineRowContent({
   lifecycleActionPending,
   retryUpdatePending,
   machineProvider,
+  canManage = true,
 }: MachineRowProps) {
   const navigate = useNavigate();
   const detailPath = getSettingsTargetPath({ machineId: host.id });
   const permission = PERMISSION_MODE_PRESENTATION[host.maxPermissionMode];
   const projectLabel = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
   const connectionLabel = machineStatusLabel({ host, now });
+  if (!canManage)
+    return (
+      <SettingsRow className="justify-between">
+        <MachineLabel
+          host={host}
+          machineProvider={machineProvider}
+          nameClassName="text-sm font-medium text-foreground"
+        />
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-subtle-foreground">
+          <MachineStatusDot tone={machineStatusTone(host)} />
+          {connectionLabel}
+        </span>
+      </SettingsRow>
+    );
 
   return (
     <SettingsRow>
@@ -196,7 +215,11 @@ export function MachineRowContent({
   );
 }
 
-export function MachinesSettingsSection() {
+export function MachinesSettingsSection({
+  children,
+}: {
+  children?: ReactNode;
+}) {
   const systemConfig = useSystemConfig();
   const [openedAt] = useState(Date.now);
   const hostsQuery = useHosts({ includeCreating: true });
@@ -219,6 +242,7 @@ export function MachinesSettingsSection() {
   const [moveServerTarget, setMoveServerTarget] = useState<Host | null>(null);
 
   const hosts = hostsQuery.data;
+  const managedHostIds = useManagedHostIds(hosts);
   const serverPrimaryHostId = systemConfig.data?.primaryHostId ?? null;
   const serverMoveEnabled = systemConfig.data?.experiments.serverMove ?? false;
   const serverMove = serverMoveStatus.data?.move ?? null;
@@ -268,6 +292,7 @@ export function MachinesSettingsSection() {
         <MachineRowContent
           key={host.id}
           host={host}
+          canManage={managedHostIds?.has(host.id) ?? true}
           isPrimary={host.id === serverPrimaryHostId}
           isThisMachine={showThisMachineBadge && host.id === localDaemonHostId}
           showServerBadge={host.id === serverPrimaryHostId}
@@ -344,21 +369,19 @@ export function MachinesSettingsSection() {
   );
 
   return (
-    <>
-      <SettingsSection
-        title="Machines"
-        bodyClassName="space-y-3 border-0 bg-transparent p-0"
-        action={
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setAddDialogOpen(true)}
-          >
-            <Icon name="Plus" className="size-3.5" />
-            Add a machine
-          </Button>
-        }
-      >
+    <SettingsPage
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setAddDialogOpen(true)}
+        >
+          <Icon name="Plus" className="size-3.5" />
+          Add a machine
+        </Button>
+      }
+    >
+      <SettingsSection bodyClassName="space-y-3 border-0 bg-transparent p-0">
         {attentionHosts.length > 0 ? (
           <AttentionBanner
             title={
@@ -396,35 +419,26 @@ export function MachinesSettingsSection() {
             )}
           </AttentionBanner>
         ) : null}
-        <div
-          role="note"
-          aria-label="About the bb server"
-          className="flex items-start gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3"
+        <SettingsInfoNote
+          ariaLabel="About the bb server"
+          title="How machines connect"
         >
-          <Icon
-            name="Info"
-            className="mt-0.5 size-4 shrink-0 text-subtle-foreground"
-            aria-hidden
-          />
-          <div className="min-w-0 space-y-1 text-xs leading-relaxed text-subtle-foreground">
-            <p className="font-medium text-foreground">How machines connect</p>
+          <p>
+            All your machines connect to one central bb server, where your
+            threads and settings are stored. Choose a machine that can stay
+            awake and online to run the server.
+          </p>
+          {serverMoveEnabled ? (
             <p>
-              All your machines connect to one central bb server, where your
-              threads and settings are stored. Choose a machine that can stay
-              awake and online to run the server.
+              To change which machine runs the server, open the ⋯ menu on
+              another machine below and choose{" "}
+              <span className="font-medium text-foreground">
+                Move server here
+              </span>
+              .
             </p>
-            {serverMoveEnabled ? (
-              <p>
-                To change which machine runs the server, open the ⋯ menu on
-                another machine below and choose{" "}
-                <span className="font-medium text-foreground">
-                  Move server here
-                </span>
-                .
-              </p>
-            ) : null}
-          </div>
-        </div>
+          ) : null}
+        </SettingsInfoNote>
         <div
           className={cn(
             "rounded-lg border border-border bg-card px-4 py-3.5",
@@ -460,6 +474,7 @@ export function MachinesSettingsSection() {
           ) : null}
         </div>
       </SettingsSection>
+      {children}
 
       <AddMachineDialog open={addDialogOpen} onOpenChange={setAddDialogOpen} />
 
@@ -505,6 +520,6 @@ export function MachinesSettingsSection() {
           if (!open) setMoveServerTarget(null);
         }}
       />
-    </>
+    </SettingsPage>
   );
 }

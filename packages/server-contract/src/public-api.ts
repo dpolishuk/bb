@@ -61,7 +61,7 @@ import {
   type AppKeybindingOverrides,
   type Environment,
   type ExperimentUpdates,
-  type Experiments,
+  type ReportedExperiments,
   type Host,
   type PendingInteraction,
   type ProjectExecutionDefaults,
@@ -170,6 +170,8 @@ import {
   type ProjectBranchesResponse,
   type ProjectCommandsQuery,
   type ProjectDefaultExecutionOptionsQuery,
+  type ProjectNewThreadExecutionQuery,
+  type NewThreadExecution,
   type ProjectFilesQuery,
   type ProjectListQuery,
   type ProjectPathsQuery,
@@ -207,7 +209,10 @@ import {
   type SetQueuedMessageGroupBoundaryRequest,
   type SendQueuedMessageRequest,
   type SendQueuedMessageResponse,
+  type SidebarBootstrapQuery,
   type SidebarBootstrapResponse,
+  type SidebarThreadPageQuery,
+  type SidebarThreadPageResponse,
   type SystemAttentionResponse,
   type SystemConfigReloadResponse,
   type SystemConfigResponse,
@@ -358,6 +363,7 @@ import {
   projectBranchesQuerySchema,
   projectCommandsQuerySchema,
   projectDefaultExecutionOptionsQuerySchema,
+  projectNewThreadExecutionQuerySchema,
   projectFilesQuerySchema,
   projectListQuerySchema,
   projectPathsQuerySchema,
@@ -398,6 +404,8 @@ import {
   threadGetQuerySchema,
   threadCountQuerySchema,
   threadListQuerySchema,
+  sidebarBootstrapQuerySchema,
+  sidebarThreadPageQuerySchema,
   threadOpenRequestSchema,
   threadPaneActionRequestSchema,
   threadSearchQuerySchema,
@@ -466,6 +474,42 @@ import {
   type RedeemAccessPairingResponse,
   type RevokeAccessCredentialResponse,
 } from "./api/access.js";
+import {
+  accessLogQuerySchema,
+  createInviteRequestSchema,
+  joinRequestSchema,
+  previewInviteRequestSchema,
+  renamePersonRequestSchema,
+  setPersonRoleRequestSchema,
+  setPlacePrivateRequestSchema,
+  setPluginAudienceRequestSchema,
+  sharedPlaceSchema,
+  shareMachineRequestSchema,
+  writePeopleNoteRequestSchema,
+  type AccessLogQuery,
+  type AccessLogResponse,
+  type CreateInviteRequest,
+  type CreateInviteResponse,
+  type CurrentPersonResponse,
+  type InviteListResponse,
+  type InvitePreview,
+  type JoinRequest,
+  type JoinResponse,
+  type PeopleResponse,
+  type Person,
+  type PlaceAccessResponse,
+  type OpenQuestionsResponse,
+  type PresenceResponse,
+  type SharedThingsResponse,
+  type PreviewInviteRequest,
+  type RenamePersonRequest,
+  type SetPersonRoleRequest,
+  type SetPlacePrivateRequest,
+  type SetPluginAudienceRequest,
+  type SharedPlace,
+  type ShareMachineRequest,
+  type WritePeopleNoteRequest,
+} from "./api/people.js";
 import {
   updateUiPreferenceRequestSchema,
   type PathUiPreferenceKey,
@@ -566,6 +610,138 @@ export const publicApiRoutes = {
       response: jsonResponse<SetRequireSignInResponse>(),
     }),
   },
+  people: {
+    list: defineRoute({
+      path: "/people",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<PeopleResponse>(),
+    }),
+    me: defineRoute({
+      path: "/people/me",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<CurrentPersonResponse>(),
+    }),
+    rename: defineRoute({
+      path: "/people/:id",
+      method: "patch",
+      request: jsonRequest<PathId, RenamePersonRequest>(
+        renamePersonRequestSchema,
+      ),
+      response: jsonResponse<Person>(),
+    }),
+    remove: defineRoute({
+      path: "/people/:id",
+      method: "delete",
+      request: noRequest<PathId>(),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    access: defineRoute({
+      path: "/people/access",
+      method: "get",
+      request: queryRequest<EmptyInput, SharedPlace>(sharedPlaceSchema),
+      response: jsonResponse<PlaceAccessResponse>(),
+    }),
+    setRole: defineRoute({
+      path: "/people/access",
+      method: "put",
+      request: jsonRequest<EmptyInput, SetPersonRoleRequest>(
+        setPersonRoleRequestSchema,
+      ),
+      response: jsonResponse<PlaceAccessResponse>(),
+    }),
+    setPrivate: defineRoute({
+      path: "/people/private",
+      method: "put",
+      request: jsonRequest<EmptyInput, SetPlacePrivateRequest>(
+        setPlacePrivateRequestSchema,
+      ),
+      response: jsonResponse<PlaceAccessResponse>(),
+    }),
+    listInvites: defineRoute({
+      path: "/people/invites",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<InviteListResponse>(),
+    }),
+    createInvite: defineRoute({
+      path: "/people/invites",
+      method: "post",
+      request: jsonRequest<EmptyInput, CreateInviteRequest>(
+        createInviteRequestSchema,
+      ),
+      response: jsonResponse<CreateInviteResponse>(),
+    }),
+    revokeInvite: defineRoute({
+      path: "/people/invites/:id",
+      method: "delete",
+      request: noRequest<PathId>(),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    previewInvite: defineRoute({
+      path: "/people/join/preview",
+      method: "post",
+      request: jsonRequest<EmptyInput, PreviewInviteRequest>(
+        previewInviteRequestSchema,
+      ),
+      response: jsonResponse<InvitePreview>(),
+    }),
+    join: defineRoute({
+      path: "/people/join",
+      method: "post",
+      request: jsonRequest<EmptyInput, JoinRequest>(joinRequestSchema),
+      response: jsonResponse<JoinResponse>(),
+    }),
+    log: defineRoute({
+      path: "/people/log",
+      method: "get",
+      request: queryRequest<EmptyInput, AccessLogQuery>(accessLogQuerySchema),
+      response: jsonResponse<AccessLogResponse>(),
+    }),
+    presence: defineRoute({
+      path: "/people/presence",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<PresenceResponse>(),
+    }),
+    questions: defineRoute({
+      path: "/people/questions",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<OpenQuestionsResponse>(),
+    }),
+    shared: defineRoute({
+      path: "/people/shared",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<SharedThingsResponse>(),
+    }),
+    shareMachine: defineRoute({
+      path: "/people/machines/:id",
+      method: "put",
+      request: jsonRequest<PathId, ShareMachineRequest>(
+        shareMachineRequestSchema,
+      ),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    writeNote: defineRoute({
+      path: "/people/notes",
+      method: "post",
+      request: jsonRequest<EmptyInput, WritePeopleNoteRequest>(
+        writePeopleNoteRequestSchema,
+      ),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    setPluginAudience: defineRoute({
+      path: "/people/plugins/:id",
+      method: "put",
+      request: jsonRequest<PathId, SetPluginAudienceRequest>(
+        setPluginAudienceRequestSchema,
+      ),
+      response: jsonResponse<OperationResponse>(),
+    }),
+  },
   promptHistory: {
     list: defineRoute({
       path: "/prompt-history",
@@ -629,7 +805,9 @@ export const publicApiRoutes = {
     sidebarBootstrap: defineRoute({
       path: "/sidebar-bootstrap",
       method: "get",
-      request: noRequest(),
+      request: optionalQueryRequest<EmptyInput, SidebarBootstrapQuery>(
+        sidebarBootstrapQuerySchema,
+      ),
       response: jsonResponse<SidebarBootstrapResponse>(),
     }),
     get: defineRoute({
@@ -667,6 +845,15 @@ export const publicApiRoutes = {
         projectDefaultExecutionOptionsQuerySchema,
       ),
       response: jsonResponse<ProjectExecutionDefaults | null>(),
+    }),
+    newThreadExecution: defineRoute({
+      path: "/projects/:id/new-thread-execution",
+      method: "get",
+      request: optionalQueryRequest<
+        PathProjectId,
+        ProjectNewThreadExecutionQuery
+      >(projectNewThreadExecutionQuerySchema),
+      response: jsonResponse<NewThreadExecution>(),
     }),
     promptHistory: defineRoute({
       path: "/projects/:id/prompt-history",
@@ -1492,6 +1679,14 @@ export const publicApiRoutes = {
   },
 
   threads: {
+    sidebarPage: defineRoute({
+      path: "/threads/sidebar-page",
+      method: "get",
+      request: optionalQueryRequest<EmptyInput, SidebarThreadPageQuery>(
+        sidebarThreadPageQuerySchema,
+      ),
+      response: jsonResponse<SidebarThreadPageResponse>(),
+    }),
     list: defineRoute({
       path: "/threads",
       method: "get",
@@ -2283,7 +2478,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, ExperimentUpdates>(
         experimentUpdatesSchema,
       ),
-      response: jsonResponse<Experiments>(),
+      response: jsonResponse<ReportedExperiments>(),
     }),
     appearance: defineRoute({
       path: "/settings/appearance",

@@ -3,6 +3,7 @@ import {
   listQueuedThreadMessages,
   setThreadExecutionOverride,
   updateQueuedThreadMessage,
+  getOwnerUserId,
 } from "@bb/db";
 import {
   turnRequestEventDataSchema,
@@ -182,6 +183,7 @@ describe("system notices", () => {
         status: "idle",
       });
       const parent = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -555,6 +557,7 @@ describe("notice recovery", () => {
         status: "active",
       });
       const blocker = await createQueuedMessageForThread(harness.deps, {
+        senderUserId: null,
         thread: parent,
         payload: { input: textInput("Behind the turn") },
       });
@@ -611,7 +614,11 @@ describe("notices to a parent mid-turn", () => {
       );
 
       expect(turnSubmitTargets(harness, parent.id)).toEqual([
-        { mode: "auto", expectedTurnId: "turn-host-steer-running" },
+        {
+          mode: "auto",
+          expectedTurnId: "turn-host-steer-running",
+          interrupt: false,
+        },
       ]);
       expect(queuedRows(harness, parent.id)).toEqual([]);
     });
@@ -635,7 +642,11 @@ describe("notices to a parent mid-turn", () => {
 
       expect(attempts).toEqual(["join-turn"]);
       expect(turnSubmitTargets(harness, parent.id)).toEqual([
-        { mode: "auto", expectedTurnId: "turn-host-steer-at-cap" },
+        {
+          mode: "auto",
+          expectedTurnId: "turn-host-steer-at-cap",
+          interrupt: false,
+        },
       ]);
       expect(queuedRows(harness, parent.id)).toEqual([]);
     });
@@ -654,7 +665,7 @@ describe("notices to a parent mid-turn", () => {
 
       await queueChildCompletedNotice(harness, parent.id);
       expect(listQueuedThreadMessages(harness.db, parent.id)).toEqual([
-        expect.objectContaining({ deliveryMode: "steer" }),
+        expect.objectContaining({ deliveryMode: "steer-if-supported" }),
       ]);
 
       holding = false;
@@ -664,7 +675,11 @@ describe("notices to a parent mid-turn", () => {
       });
 
       expect(turnSubmitTargets(harness, parent.id)).toEqual([
-        { mode: "auto", expectedTurnId: "turn-host-steer-held" },
+        {
+          mode: "auto",
+          expectedTurnId: "turn-host-steer-held",
+          interrupt: false,
+        },
       ]);
       expect(queuedRows(harness, parent.id)).toEqual([]);
     });
@@ -712,7 +727,11 @@ describe("notices to a parent mid-turn", () => {
 
       await vi.waitFor(() => {
         expect(turnSubmitTargets(harness, parent.id)).toEqual([
-          { mode: "auto", expectedTurnId: "turn-host-steer-question" },
+          {
+            mode: "auto",
+            expectedTurnId: "turn-host-steer-question",
+            interrupt: false,
+          },
         ]);
       });
       expect(queuedRows(harness, parent.id)).toEqual([]);
@@ -734,7 +753,7 @@ describe("notices to a parent mid-turn", () => {
 
       await queueChildCompletedNotice(harness, parent.id);
       expect(listQueuedThreadMessages(harness.db, parent.id)).toEqual([
-        expect.objectContaining({ deliveryMode: "steer" }),
+        expect.objectContaining({ deliveryMode: "steer-if-supported" }),
       ]);
       expect(queuedRows(harness, parent.id)).toEqual([
         expect.objectContaining({
@@ -754,10 +773,62 @@ describe("notices to a parent mid-turn", () => {
 
       await vi.waitFor(() => {
         expect(turnSubmitTargets(harness, parent.id)).toEqual([
-          { mode: "auto", expectedTurnId: "turn-host-steer-offline" },
+          {
+            mode: "auto",
+            expectedTurnId: "turn-host-steer-offline",
+            interrupt: false,
+          },
         ]);
       });
       expect(queuedRows(harness, parent.id)).toEqual([]);
+    });
+  });
+
+  it("re-checks pending interactions inside the dispatch transaction when a question lands mid-dispatch", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread: parent } = seedRunnableThread(harness, {
+        hostId: "host-steer-question-toctou",
+        status: "active",
+      });
+
+      const originalHasPending =
+        harness.deps.pendingInteractions.hasTurnBoundPendingThreadInteraction.bind(
+          harness.deps.pendingInteractions,
+        );
+      let injected = false;
+      vi.spyOn(
+        harness.deps.pendingInteractions,
+        "hasTurnBoundPendingThreadInteraction",
+      ).mockImplementation((threadId) => {
+        const result = originalHasPending(threadId);
+        if (!result && !injected && threadId === parent.id) {
+          injected = true;
+          queueMicrotask(() => {
+            const registered =
+              harness.deps.pendingInteractions.registerPendingInteraction({
+                interaction: {
+                  threadId: parent.id,
+                  turnId: "turn-host-steer-question-toctou",
+                  providerId: "codex",
+                  providerThreadId: "provider-host-steer-question-toctou",
+                  providerRequestId: "request-steer-question-toctou",
+                  payload: createUserQuestionPayload(),
+                },
+              });
+            if (registered.outcome === "rejected") {
+              throw new Error(`Expected registration: ${registered.reason}`);
+            }
+          });
+        }
+        return result;
+      });
+
+      await queueChildCompletedNotice(harness, parent.id);
+
+      expect(turnSubmitTargets(harness, parent.id)).toEqual([]);
+      expect(queuedRows(harness, parent.id)).toEqual([
+        expect.objectContaining({ waitingOn: { kind: "interaction" } }),
+      ]);
     });
   });
 });

@@ -2,8 +2,12 @@ import type {
   ThreadListFilters,
   ThreadSearchFilters,
   EnvironmentFilePreviewSource,
+  PluginMentionTrigger,
 } from "@bb/client-core";
-import type { WorkspacePathSearchFolders } from "@bb/server-contract";
+import {
+  DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
+  type WorkspacePathSearchFolders,
+} from "@bb/server-contract";
 import {
   DEFAULT_THREAD_STORAGE_FILE_LIST_OPTIONS,
   type ThreadStorageFileListOptions,
@@ -60,12 +64,14 @@ const MACHINE_ENVIRONMENT_QUERY_KEY = "machine-environment";
 const SYSTEM_CONFIG_QUERY_KEY = "systemConfig";
 const SYSTEM_AI_SERVICES_QUERY_KEY = "systemAiServices";
 const UI_PREFERENCES_QUERY_KEY = "uiPreferences";
+const PEOPLE_QUERY_KEY = "people";
 const SYSTEM_THEME_QUERY_KEY = "systemTheme";
 export const SYSTEM_EXECUTION_OPTIONS_QUERY_KEY = "systemExecutionOptions";
 const SYSTEM_CLI_SKILLS_QUERY_KEY = "systemCliSkills";
 const SYSTEM_CLI_COMMAND_QUERY_KEY = "systemCliCommand";
 const SYSTEM_VERSION_QUERY_KEY = "systemVersion";
 const SYSTEM_APP_UPDATE_QUERY_KEY = "systemAppUpdate";
+const SYSTEM_MOBILE_APP_RELEASES_QUERY_KEY = "systemMobileAppReleases";
 const SERVER_MOVE_STATUS_QUERY_KEY = "serverMoveStatus";
 const HOST_PROVIDER_CLI_STATUS_QUERY_KEY = "hostProviderCliStatus";
 const HOST_PROVIDER_CLI_INSTALL_JOBS_QUERY_KEY = "hostProviderCliInstallJobs";
@@ -77,6 +83,7 @@ const PLUGIN_LIST_QUERY_KEY = "plugin-list";
 const PLUGIN_SAFE_MODE_QUERY_KEY = "plugin-safe-mode";
 const PLUGIN_SETTINGS_VIEW_QUERY_KEY = "plugin-settings-view";
 const PLUGIN_CONTRIBUTIONS_QUERY_KEY = "plugin-contributions";
+const PLUGIN_MENTION_SEARCH_QUERY_KEY = "plugin-mention-search";
 const PLUGIN_SDK_SETTINGS_QUERY_KEY = "plugin-settings";
 const PLUGIN_SOURCE_QUERY_KEY = "plugin-source";
 const PLUGIN_CATALOG_SEARCH_QUERY_KEY = "plugin-catalog-search";
@@ -266,6 +273,7 @@ type ProjectCommandsQueryKey = readonly [
   string | undefined,
   string | null,
   string | null,
+  string | null,
 ];
 type AllProjectCommandsQueryKeyPrefix = readonly [
   typeof PROJECT_COMMANDS_QUERY_KEY,
@@ -434,6 +442,9 @@ type SystemCliSkillsQueryKey = readonly [typeof SYSTEM_CLI_SKILLS_QUERY_KEY];
 type SystemCliCommandQueryKey = readonly [typeof SYSTEM_CLI_COMMAND_QUERY_KEY];
 type SystemVersionQueryKey = readonly [typeof SYSTEM_VERSION_QUERY_KEY];
 type SystemAppUpdateQueryKey = readonly [typeof SYSTEM_APP_UPDATE_QUERY_KEY];
+type SystemMobileAppReleasesQueryKey = readonly [
+  typeof SYSTEM_MOBILE_APP_RELEASES_QUERY_KEY,
+];
 type ServerMoveStatusQueryKey = readonly [typeof SERVER_MOVE_STATUS_QUERY_KEY];
 type HostProviderCliStatusQueryKey = readonly [
   typeof HOST_PROVIDER_CLI_STATUS_QUERY_KEY,
@@ -697,6 +708,18 @@ export function sidebarNavigationQueryKey(): SidebarNavigationQueryKey {
   return [SIDEBAR_NAVIGATION_QUERY_KEY];
 }
 
+export function compactSidebarNavigationQueryKey(
+  limit = DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
+) {
+  return [SIDEBAR_NAVIGATION_QUERY_KEY, "compact", limit] as const;
+}
+
+export function compactSidebarPagesQueryKey(
+  limit = DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
+) {
+  return [SIDEBAR_NAVIGATION_QUERY_KEY, "compact-pages", limit] as const;
+}
+
 export function threadsQueryKey(): ThreadsQueryKey {
   return [THREADS_QUERY_KEY];
 }
@@ -793,6 +816,9 @@ export function allThreadPendingInteractionsQueryKeyPrefix(): ThreadPendingInter
   return [THREAD_PENDING_INTERACTIONS_QUERY_KEY];
 }
 
+export function terminalSessionQueryKey(id: string) {
+  return ["terminalSession", id] as const;
+}
 export function terminalsQueryKey(
   scope: TerminalQueryScope,
 ): TerminalsQueryKey {
@@ -808,6 +834,7 @@ export function projectCommandsQueryKey(
   providerId: string | undefined,
   environmentId: string | null,
   hostId: string | null,
+  threadId: string | null,
 ): ProjectCommandsQueryKey {
   return [
     PROJECT_COMMANDS_QUERY_KEY,
@@ -815,6 +842,7 @@ export function projectCommandsQueryKey(
     providerId,
     environmentId,
     hostId,
+    threadId,
   ];
 }
 
@@ -1047,6 +1075,27 @@ export function systemAiServicesQueryKey(): SystemAiServicesQueryKey {
   return [SYSTEM_AI_SERVICES_QUERY_KEY];
 }
 
+export function allPeopleQueryKeyPrefix(): readonly [typeof PEOPLE_QUERY_KEY] {
+  return [PEOPLE_QUERY_KEY];
+}
+
+export function managedHostsQueryKey(
+  hostIds: readonly string[],
+): readonly [typeof PEOPLE_QUERY_KEY, "managed-hosts", ...string[]] {
+  return [PEOPLE_QUERY_KEY, "managed-hosts", ...hostIds];
+}
+
+export function peopleQueryKey(): readonly [typeof PEOPLE_QUERY_KEY, "list"] {
+  return [PEOPLE_QUERY_KEY, "list"];
+}
+
+export function currentPersonQueryKey(): readonly [
+  typeof PEOPLE_QUERY_KEY,
+  "me",
+] {
+  return [PEOPLE_QUERY_KEY, "me"];
+}
+
 export function uiPreferencesQueryKey(): UiPreferencesQueryKey {
   return [UI_PREFERENCES_QUERY_KEY];
 }
@@ -1065,6 +1114,10 @@ export function systemVersionQueryKey(): SystemVersionQueryKey {
 
 export function systemAppUpdateQueryKey(): SystemAppUpdateQueryKey {
   return [SYSTEM_APP_UPDATE_QUERY_KEY];
+}
+
+export function systemMobileAppReleasesQueryKey(): SystemMobileAppReleasesQueryKey {
+  return [SYSTEM_MOBILE_APP_RELEASES_QUERY_KEY];
 }
 
 export function serverMoveStatusQueryKey(): ServerMoveStatusQueryKey {
@@ -1167,6 +1220,14 @@ export function pluginListQueryKey(enabled: boolean) {
   return [PLUGIN_LIST_QUERY_KEY, enabled] as const;
 }
 
+export function pluginShellSummaryQueryKey() {
+  return [PLUGIN_LIST_QUERY_KEY, "shell-summary"] as const;
+}
+
+export function pluginServicesQueryKey() {
+  return [PLUGIN_LIST_QUERY_KEY, "services"] as const;
+}
+
 export function allPluginListQueryKeyPrefix() {
   return [PLUGIN_LIST_QUERY_KEY] as const;
 }
@@ -1189,6 +1250,32 @@ export function pluginContributionsQueryKey() {
 
 export function allPluginContributionsQueryKeyPrefix() {
   return [PLUGIN_CONTRIBUTIONS_QUERY_KEY] as const;
+}
+
+interface PluginMentionSearchScope {
+  trigger: PluginMentionTrigger;
+  projectId: string | null;
+  threadId: string | null;
+}
+
+export function pluginMentionSearchScopeQueryKeyPrefix(
+  scope: PluginMentionSearchScope,
+) {
+  return [
+    PLUGIN_MENTION_SEARCH_QUERY_KEY,
+    scope.trigger,
+    scope.projectId,
+    scope.threadId,
+  ] as const;
+}
+
+export function pluginMentionSearchQueryKey(
+  scope: PluginMentionSearchScope & { query: string },
+) {
+  return [
+    ...pluginMentionSearchScopeQueryKeyPrefix(scope),
+    scope.query,
+  ] as const;
 }
 
 export function pluginSdkSettingsQueryKey(pluginId: string) {

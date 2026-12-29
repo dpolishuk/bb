@@ -6,7 +6,7 @@ import {
 import {
   createPanelActionDestination,
   PluginPanelTabContent,
-  usePluginPanelActions,
+  usePluginTabActions,
 } from "@/components/plugin/PluginPanelActions";
 import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
 import { useEnvironmentCheckoutDisplay } from "@/hooks/queries/git-plugin-queries";
@@ -24,7 +24,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useSystemProviderInfo } from "@/hooks/queries/system-queries";
+import { useSystemProviderInfo } from "@/hooks/queries/system-provider-info-query";
 import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
 import { useAtom } from "jotai";
 import { useDesktopBrowserReveal } from "@/lib/use-desktop-browser-reveal";
@@ -53,6 +53,7 @@ import { HEADER_ICON_BUTTON_CLASS } from "@/components/layout/AppPageHeader";
 import type {
   JsonValue,
   PluginThreadActionsInlineItem,
+  ExperimentalPanelLocation,
 } from "@get-bb/plugin-sdk";
 import { ThreadActionsMenu } from "@/components/thread/ThreadActionsMenu";
 import { Button } from "@bb/shared-ui/button";
@@ -71,7 +72,7 @@ import type { LiveFileRoot } from "@/hooks/useResolvedLiveFileTarget";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
 import { useConnectionAwareQueryState } from "@/hooks/queries/connection-aware-query-state";
 import { useThreadTerminals } from "@/hooks/queries/thread-terminal-queries";
-import { useThreadTimelineSubscription } from "@/hooks/queries/thread-panel-queries";
+import { useThreadTimelineSubscription } from "@/hooks/queries/thread-detail-queries";
 import { usePanelBrowser } from "@/components/secondary-panel/usePanelBrowser";
 import { usePanelFiles } from "@/components/secondary-panel/usePanelFiles";
 import { usePanelTerminals } from "@/components/secondary-panel/usePanelTerminals";
@@ -125,6 +126,8 @@ import {
   LazyWorkspaceFilePreviewTabContent,
 } from "@/components/secondary-panel/lazySecondaryPanelComponents";
 import { usePanelTabPresenter } from "@/components/secondary-panel/usePanelTabPresenter";
+import type { PluginTabContext } from "@/components/plugin/PluginTabs";
+import { usePluginTabPresentations } from "@/components/plugin/PluginTabPresentations";
 import { createFileOpenerOriginalTab } from "@/components/plugin/file-opener-tabs";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
 import {
@@ -140,7 +143,7 @@ import {
   usePluginSlotKind,
   type PluginMessageActionSlot,
 } from "@/lib/plugin-slots";
-import { getFileExtension } from "@/lib/plugin-slot-resolvers";
+import { getFileOpenerClaim } from "@/lib/plugin-slot-resolvers";
 import { Icon } from "@bb/shared-ui/icon";
 import { getBbDesktopInfo, isDesktopBrowserAvailable } from "@/lib/bb-desktop";
 import { UrlOpenRoutingProvider } from "@/lib/url-open-routing";
@@ -176,7 +179,10 @@ import {
   resolveThreadWorkspaceOpenPath,
 } from "./threadWorkspaceOpenPath";
 import { useThreadFileLinkOpener } from "@/hooks/useLocalFileLinkOpener";
-import { resolveThreadLocalFilePath } from "@/lib/thread-local-file-links";
+import {
+  resolveThreadLocalFilePath,
+  toFileOpenLocation,
+} from "@/lib/thread-local-file-links";
 import {
   MarkdownLocalFileContextMenuContext,
   MarkdownLocalFileOpenTargetsContext,
@@ -316,8 +322,30 @@ function ThreadDetailViewInternal(
       threadTabEnvironmentId === null ? null : { id: threadTabEnvironmentId },
     [threadTabEnvironmentId],
   );
+  const panelEnvironmentId =
+    threadTabEnvironmentId ?? pickedWorktree?.id ?? null;
+  const panelLocation = useMemo<ExperimentalPanelLocation | null>(
+    () =>
+      panelEnvironmentId === null
+        ? null
+        : { kind: "environment", environmentId: panelEnvironmentId },
+    [panelEnvironmentId],
+  );
+  const pluginTabContext = useMemo<PluginTabContext | null>(
+    () =>
+      threadId === undefined
+        ? null
+        : {
+            kind: "thread",
+            threadId,
+            environment: threadTabEnvironment,
+            location: panelLocation,
+          },
+    [panelLocation, threadId, threadTabEnvironment],
+  );
   const threadFixedTabs = useThreadFixedTabs({
     threadId: thread?.id ?? null,
+    location: panelLocation,
     environmentId: threadTabEnvironmentId,
   });
   const threadFixedViewTabs = useMemo(
@@ -401,6 +429,7 @@ function ThreadDetailViewInternal(
     openPluginDetail,
     openPluginPanel,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
     reopenClosedTab,
     reorderTab,
     selectFileSearchResult,
@@ -414,6 +443,7 @@ function ThreadDetailViewInternal(
     onCloseLastTab: secondaryPanelDrawerVisibility.closeDrawer,
     storageFiles: threadStorageFiles,
     terminalSessions: terminalsListQuery.data?.sessions,
+    pluginTabContext,
   });
   const panelBrowser = usePanelBrowser({
     available: isDesktopBrowserAvailable(),
@@ -425,7 +455,15 @@ function ThreadDetailViewInternal(
   const openBrowser = panelBrowser.open;
   const openBrowserUrl = panelBrowser.openUrl;
   const pluginFileOpeners = usePluginSlotKind("fileOpeners");
-  const registeredThreadActions = usePluginSlotKind("threadPanelActions");
+  const registeredTabs = usePluginSlotKind("tabs");
+  const registeredThreadActions = useMemo(
+    () =>
+      registeredTabs.filter(
+        (tab) =>
+          tab.availability === "action" && tab.context.kind !== "nav-panel",
+      ),
+    [registeredTabs],
+  );
   useThreadOpenFileSignal({
     threadId,
     environmentId: thread?.environmentId,
@@ -512,11 +550,17 @@ function ThreadDetailViewInternal(
           }),
     [loadedTerminalSessions, orderedSecondaryFileTabs, pendingTerminalIds],
   );
+  const pluginTabPresentations = usePluginTabPresentations(
+    syncedOrderedSecondaryFileTabs,
+    pluginTabContext,
+  );
   const presentPanelTab = usePanelTabPresenter({
     tabs: syncedOrderedSecondaryFileTabs,
     terminalsById,
     pluginActions: registeredThreadActions,
+    pluginPresentations: pluginTabPresentations.byTabId,
     workspaceTags,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
   });
   useEffect(() => {
     if (terminalsListQuery.data === undefined) {
@@ -703,10 +747,9 @@ function ThreadDetailViewInternal(
     else toggleWorkspacePanel();
   }, [isSecondaryPanelOpen, panel, toggleWorkspacePanel]);
   const surfaceHost = useAppNavigationHostRef();
-  const pluginPanelActions = usePluginPanelActions({
+  const pluginPanelActions = usePluginTabActions({
     hostRef: surfaceHost,
-    threadId,
-    environmentId: threadTabEnvironmentId,
+    context: pluginTabContext,
     actions: threadFixedTabs.actions,
   });
   const openThreadInfo = useCallback(
@@ -1025,6 +1068,7 @@ function ThreadDetailViewInternal(
     threadStorageRootPath,
   } = useThreadFileLinkOpener({
     environment,
+    isHostless: thread?.environmentId === null,
     openFilePreview: openLiveFilePreview,
     threadId,
   });
@@ -1042,7 +1086,7 @@ function ThreadDetailViewInternal(
   const handleSelectFileSearchResult = useCallback(
     (selection: FileSearchSelection) => {
       selectFileSearchResult(
-        selection.source === "host"
+        selection.source === "host" && selection.hostId === undefined
           ? resolveThreadLocalFilePath({
               path: selection.path,
               threadStorage:
@@ -1170,13 +1214,8 @@ function ThreadDetailViewInternal(
   });
   const getLocalFileContextMenuItems = useCallback(
     (link: ThreadTimelineLocalFileLink) => {
-      const extension = getFileExtension(link.path);
       const matching =
-        extension === null
-          ? []
-          : pluginFileOpeners.filter((opener) =>
-              opener.extensions.includes(extension),
-            );
+        getFileOpenerClaim(pluginFileOpeners, link.path)?.claimants ?? [];
       const lineNumber = getFilePreviewLineRangeStart({
         lineRange: link.lineRange,
       });
@@ -1281,7 +1320,7 @@ function ThreadDetailViewInternal(
 
   if (threadQueryState.status === "loading") {
     return (
-      <RouteLoadingSkeleton isBoundedPane={isBoundedPane}>
+      <RouteLoadingSkeleton isBoundedPane={isBoundedPane} variant="thread">
         <ThreadTimelineLoadingSkeleton />
       </RouteLoadingSkeleton>
     );
@@ -1318,37 +1357,54 @@ function ThreadDetailViewInternal(
   const onCreateNewThreadInEnvironment =
     reusesEnvironment && projectId ? createThreadInEnvironment : null;
   const threadTitle = getThreadDisplayTitle(thread);
-  const responsiveWorkspaceActions: PluginThreadActionsInlineItem[] =
-    workspaceOpenPath && preferredDirectoryTarget
-      ? [
-          preferredDirectoryTarget,
-          ...directoryOpenTargets.filter(
-            (target) => target.id !== preferredDirectoryTarget.id,
-          ),
-        ].map((target) => ({
-          key: `workspace/${target.id}`,
-          group: THREAD_HEADER_ACTIONS_GROUP,
-          action: {
-            icon: "FolderOpen",
-            label: `Open workspace in ${target.label}`,
-            run: async () => {
-              if (target.id === preferredDirectoryTarget.id) {
-                await openPathInPreferredDirectoryTarget({
-                  lineNumber: null,
-                  path: workspaceOpenPath,
-                });
-                return;
-              }
-              await openPathInDirectoryTarget({
-                lineNumber: null,
-                path: workspaceOpenPath,
-                rememberTarget: true,
-                targetId: target.id,
-              });
-            },
+  const responsiveWorkspaceActions: PluginThreadActionsInlineItem[] = [];
+  if (workspaceOpenPath && preferredDirectoryTarget) {
+    const openWorkspaceInTarget = async (targetId: string): Promise<void> => {
+      const target = directoryOpenTargets.find(
+        (candidate) => candidate.id === targetId,
+      );
+      if (target === undefined || target.id === preferredDirectoryTarget.id) {
+        await openPathInPreferredDirectoryTarget({
+          lineNumber: null,
+          path: workspaceOpenPath,
+        });
+        return;
+      }
+      await openPathInDirectoryTarget({
+        lineNumber: null,
+        path: workspaceOpenPath,
+        rememberTarget: true,
+        targetId: target.id,
+      });
+    };
+    responsiveWorkspaceActions.push({
+      key: "workspace/preferred",
+      group: THREAD_HEADER_ACTIONS_GROUP,
+      action: {
+        icon: "FolderOpen",
+        label: `Open folder in ${preferredDirectoryTarget.label}`,
+        run: () => openWorkspaceInTarget(preferredDirectoryTarget.id),
+      },
+    });
+    if (directoryOpenTargets.length > 1)
+      responsiveWorkspaceActions.push({
+        key: "workspace/choose",
+        group: THREAD_HEADER_ACTIONS_GROUP,
+        action: {
+          icon: "FolderOpen",
+          label: "Open folder in…",
+          choices: {
+            items: directoryOpenTargets.map((target) => ({
+              id: target.id,
+              label: target.label,
+              selected: target.id === preferredDirectoryTarget.id,
+            })),
           },
-        }))
-      : [];
+          run: ({ value }) =>
+            openWorkspaceInTarget(value ?? preferredDirectoryTarget.id),
+        },
+      });
+  }
   const workspaceOpenButton =
     workspaceOpenPath && preferredDirectoryTarget ? (
       <ThreadWorkspaceOpenButton
@@ -1520,6 +1576,7 @@ function ThreadDetailViewInternal(
               environment?.hostId ?? pickedWorktree?.hostId ?? null
             }
             currentThreadId={thread.id}
+            worktrees={worktrees}
             onAutoFocusHandled={handleNewTabAutoFocusHandled}
             onSelect={handleSelectFileSearchResult}
             onOpenBrowser={() => {
@@ -1580,6 +1637,14 @@ function ThreadDetailViewInternal(
               hostId={tab.hostId}
               isPanelOpen={isSecondaryPanelOpen}
               lineRange={tab.lineRange}
+              onSelectionAddToChat={handleSelectionAddToChat}
+              onSwitchHost={(hostId) => {
+                openLiveFilePreview({
+                  target: { kind: "host", hostId, path: tab.path },
+                  location: toFileOpenLocation(tab.lineRange),
+                });
+                closeTab(tab.id);
+              }}
             />
           );
         }
@@ -1636,6 +1701,7 @@ function ThreadDetailViewInternal(
               kind: "thread",
               threadId: thread.id,
               environment: threadTabEnvironment,
+              location: panelLocation,
             }}
             fileOpenerOriginal={fileOpenerOriginal}
           />
@@ -1688,6 +1754,7 @@ function ThreadDetailViewInternal(
               tabs={panelTabs}
             />
             {threadFixedTabs.observers}
+            {pluginTabPresentations.observers}
             <ThreadDetailSecondaryContent
               header={timelineHeader}
               main={threadScreen}

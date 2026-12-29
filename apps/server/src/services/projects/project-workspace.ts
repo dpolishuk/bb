@@ -85,7 +85,7 @@ export function resolveProjectWorkspaceTarget(
       throw new ApiError(
         409,
         "environment_not_ready",
-        "Environment workspace is not ready",
+        "Environment folder is not ready",
       );
     }
     return { hostId: environment.hostId, path: environment.path };
@@ -151,6 +151,7 @@ export function resolveProjectCommandWorkspace(
 }
 
 export interface ProjectSkillWorkspace {
+  projectId: string;
   hostId: string | null;
   cwd: string | null;
 }
@@ -164,7 +165,10 @@ export function resolveProjectSkillWorkspace(
     args.hostId === undefined &&
     resolvePrimaryHostId(deps) === null
   ) {
-    return { hostId: null, cwd: null };
+    return { projectId: args.projectId, hostId: null, cwd: null };
   }
-  return resolveProjectCommandWorkspace(deps, args);
+  return {
+    projectId: args.projectId,
+    ...resolveProjectCommandWorkspace(deps, args),
+  };
 }

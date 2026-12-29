@@ -1,3 +1,15 @@
+import { Navigate, Shell, ThreadsView } from "@get-bb/plugin";
+import { definePlugin, useService } from "@get-bb/plugin/app";
+import {
+  type MessageDirectiveProps,
+  type FileOpenerProps,
+  type FileOpenerSource,
+  Markdown,
+  type CodeFenceRendererProps,
+  FilePreview,
+  WideBlock,
+  useExperiment,
+} from "@get-bb/plugin/ui";
 import {
   useEffect,
   useLayoutEffect,
@@ -11,18 +23,6 @@ import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  definePluginApp,
-  experimental_FilePreview as FilePreview,
-  experimental_useExperiment as useExperiment,
-  Markdown,
-  useBbNavigate,
-  useRpc,
-  type ExperimentalCodeFenceRendererProps,
-  type PluginFileOpenerProps,
-  type PluginFileOpenerSource,
-  type PluginMessageDirectiveProps,
-} from "@get-bb/plugin-sdk/app";
-import {
   FRAME_HEIGHT_BEFORE_FIRST_REPORT,
   FRAME_MAX_HEIGHT,
   FRAME_MIN_HEIGHT,
@@ -33,7 +33,7 @@ import {
   readFrameContentHeight,
   readFrameLinkRequest,
 } from "./frame";
-import type { inlineVisRpcContract, PreviewTarget } from "./server.js";
+import { InlineVis, type PreviewTarget } from "./contract.js";
 import { appFontCss, useFrameTheme } from "./theme";
 
 type PreviewSource = "workspace" | "thread-storage";
@@ -510,24 +510,26 @@ function HtmlFrame({
   });
 
   return (
-    <div
-      data-inline-vis-frame=""
-      className="group/inline-vis relative my-2"
-      style={{ height }}
-    >
-      <ThemedFrame
-        title={title}
-        content={content}
-        baseHref={baseHref}
-        onContentHeight={(reported) => {
-          rememberFrameHeight(heightKey, reported);
-          setContentHeight(reported);
-        }}
-      />
-      <div className="absolute right-2 top-2 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/inline-vis:opacity-100 pointer-coarse:opacity-100">
-        {action}
+    <WideBlock fit="fill" className="my-2">
+      <div
+        data-inline-vis-frame=""
+        className="group/inline-vis relative"
+        style={{ height }}
+      >
+        <ThemedFrame
+          title={title}
+          content={content}
+          baseHref={baseHref}
+          onContentHeight={(reported) => {
+            rememberFrameHeight(heightKey, reported);
+            setContentHeight(reported);
+          }}
+        />
+        <div className="absolute right-2 top-2 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/inline-vis:opacity-100 pointer-coarse:opacity-100">
+          {action}
+        </div>
       </div>
-    </div>
+    </WideBlock>
   );
 }
 
@@ -536,9 +538,9 @@ function InlineVisDirective({
   source,
   message,
   previewCache,
-}: PluginMessageDirectiveProps & { previewCache: PreviewCache }) {
-  const rpc = useRpc<typeof inlineVisRpcContract>();
-  const navigate = useBbNavigate();
+}: MessageDirectiveProps & { previewCache: PreviewCache }) {
+  const service = useService(InlineVis);
+  const navigate = useService(Navigate);
   const fileAttr = attributes.file?.trim() ?? "";
   const sourceAttr = attributes.source;
   const heightAttr = attributes.height;
@@ -581,7 +583,7 @@ function InlineVisDirective({
 
     void (async () => {
       try {
-        const result = await rpc.call("preparePreview", {
+        const result = await service.preparePreview({
           threadId: message.threadId,
           file: fileAttr,
           ...(sourceAttr === undefined ? {} : { source: sourceAttr }),
@@ -620,7 +622,7 @@ function InlineVisDirective({
     heightError,
     message.threadId,
     previewCache,
-    rpc,
+    service,
     sourceAttr,
   ]);
 
@@ -696,7 +698,7 @@ function InlineVisDirective({
   }
 
   const openPreview = () => {
-    navigate.experimental_openFilePreview({
+    navigate.openFilePreview({
       target: state.target,
       location: null,
       ...(state.kind === "html" ? { opener: PAGE_OPENER_ID } : {}),
@@ -743,7 +745,7 @@ function InlineVisDirective({
     >
       <Markdown
         content={state.content}
-        experimental_document={{
+        document={{
           threadId: message.threadId,
           rootPath: state.rootPath,
           target: state.target,
@@ -759,7 +761,7 @@ function InlineVisFence({
   index,
   message,
   Original,
-}: ExperimentalCodeFenceRendererProps) {
+}: CodeFenceRendererProps) {
   const [sourceShown, setSourceShown] = useState(false);
 
   if (status === "streaming") {
@@ -804,7 +806,7 @@ const PAGE_OPENER_ID = "page";
 
 function pageTarget(
   path: string,
-  source: PluginFileOpenerSource,
+  source: FileOpenerSource,
 ): PreviewTarget | null {
   if (source.kind === "workspace" && source.environmentId !== null) {
     return { kind: "workspace", environmentId: source.environmentId, path };
@@ -826,7 +828,7 @@ function InlinedPageFrame({
   content: string;
   baseHref: string;
 }) {
-  const rpc = useRpc<typeof inlineVisRpcContract>();
+  const service = useService(InlineVis);
   const targetKey = JSON.stringify(target);
   const latestTarget = useRef(target);
   useLayoutEffect(() => {
@@ -835,7 +837,7 @@ function InlinedPageFrame({
   const [inlined, setInlined] = useState<string | null>(null);
   useEffect(() => {
     const cleanup = new AbortController();
-    rpc.call("inlineAssets", { target: latestTarget.current, content }).then(
+    service.inlineAssets({ target: latestTarget.current, content }).then(
       (result) => {
         if (!cleanup.signal.aborted) setInlined(result.content);
       },
@@ -844,7 +846,7 @@ function InlinedPageFrame({
       },
     );
     return () => cleanup.abort();
-  }, [rpc, targetKey, content]);
+  }, [service, targetKey, content]);
   if (inlined === null) return null;
   return (
     <ThemedFrame
@@ -856,11 +858,7 @@ function InlinedPageFrame({
   );
 }
 
-function InlineVisPageOpener({
-  path,
-  source,
-  Original,
-}: PluginFileOpenerProps) {
+function InlineVisPageOpener({ path, source, Original }: FileOpenerProps) {
   const embedAssets = useExperiment(EMBED_ASSETS_EXPERIMENT);
   const target = pageTarget(path, source);
   if (target === null) return <Original />;
@@ -889,32 +887,35 @@ function InlineVisPageOpener({
   );
 }
 
-export default definePluginApp((app) => {
-  const previewCache: PreviewCache = new Map();
-  app.slots.messageDirective({
-    id: "inline-vis",
-    component: (props) => (
-      <InlineVisDirective
-        key={JSON.stringify([
-          props.message.threadId,
-          props.message.id,
-          props.attributes.source ?? "workspace",
-          props.attributes.file?.trim() ?? "",
-        ])}
-        {...props}
-        previewCache={previewCache}
-      />
-    ),
-  });
-  app.slots.fileOpener({
-    id: PAGE_OPENER_ID,
-    title: "Inline visualization page",
-    extensions: [],
-    component: InlineVisPageOpener,
-  });
-  app.slots.experimental_codeFenceRenderer({
-    id: "inline-vis",
-    languages: ["inline-vis"],
-    component: InlineVisFence,
-  });
+export default definePlugin({
+  inject: [InlineVis, Navigate, Shell, ThreadsView],
+  apply(ctx) {
+    const previewCache: PreviewCache = new Map();
+    ctx.threadsView.messageDirective.add({
+      id: "inline-vis",
+      component: (props) => (
+        <InlineVisDirective
+          key={JSON.stringify([
+            props.message.threadId,
+            props.message.id,
+            props.attributes.source ?? "workspace",
+            props.attributes.file?.trim() ?? "",
+          ])}
+          {...props}
+          previewCache={previewCache}
+        />
+      ),
+    });
+    ctx.shell.fileOpener.add({
+      id: PAGE_OPENER_ID,
+      title: "Inline visualization page",
+      extensions: [],
+      component: InlineVisPageOpener,
+    });
+    ctx.shell.codeFenceRenderer.add({
+      id: "inline-vis",
+      languages: ["inline-vis"],
+      component: InlineVisFence,
+    });
+  },
 });

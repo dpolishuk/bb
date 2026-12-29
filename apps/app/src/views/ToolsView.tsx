@@ -1,4 +1,5 @@
 import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
+import { PluginDetailLoading } from "@/components/plugin/PluginDetailLoading";
 import { useOpenNewThread } from "@/hooks/useOpenNewThread";
 import { AppNavigationSurfaceProvider } from "@/lib/app-navigation-host";
 import {
@@ -14,6 +15,7 @@ import {
   takeLegacyPluginWorkspaceTabs,
 } from "@/components/plugin/plugin-workspace-state";
 import { PluginDetailTabContent } from "@/components/plugin/plugin-detail-navigation";
+import { NO_PLUGIN_TAB_PRESENTATIONS } from "@/components/plugin/PluginTabPresentations";
 import {
   NO_WORKSPACE_TAGS,
   usePanelTabPresenter,
@@ -78,10 +80,10 @@ import {
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
 import {
-  removePlugin,
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
+import { removePlugin } from "@/hooks/queries/plugin-management-queries";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
@@ -99,7 +101,7 @@ import { secondaryPanelWidthPercentAtom } from "@/components/secondary-panel/thr
 import { ThreadSecondaryPanel } from "@/components/secondary-panel/ThreadSecondaryPanel";
 import type { SecondaryPanelRenderableTab } from "@/components/secondary-panel/secondaryPanelTab";
 import type { SecondaryPanelFixedTab } from "@/components/secondary-panel/ThreadSecondaryPanel";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 
 function ResourceBodyFallback() {
   return (
@@ -340,14 +342,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
       />
     );
   } else if (isLoading) {
-    detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
+    detailContent = <PluginDetailLoading />;
   } else if (selectedPlugin !== null && configurationOpen) {
     detailContent = (
       <PluginSettingsPage
@@ -393,14 +388,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
       />
     );
   } else if (catalogQuery.isFetching && catalogQuery.data === undefined) {
-    detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
+    detailContent = <PluginDetailLoading />;
   } else if (selectedCatalogEntry?.installed) {
     detailContent = (
       <ResourceListState
@@ -479,7 +467,7 @@ export function PluginDetailPaneView({ pluginId }: { pluginId: string }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-hidden">
-        <Suspense fallback={<ResourceBodyFallback />}>
+        <Suspense fallback={<PluginDetailLoading />}>
           <PluginDetailToolView detailKey={pluginId} />
         </Suspense>
       </div>
@@ -513,6 +501,7 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     closeTab: closePanelTab,
     openPluginDetail,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
     reorderTab,
   } = useThreadFileTabs({
     panelStateId: PLUGINS_BROWSE_PANEL_STATE_ID,
@@ -641,7 +630,9 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     tabs: detailTabs,
     terminalsById: NO_TERMINALS,
     pluginActions: [],
+    pluginPresentations: NO_PLUGIN_TAB_PRESENTATIONS,
     workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
   });
   const panelTabs = useMemo<readonly SecondaryPanelRenderableTab[]>(
     () =>

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readTag } from "../../internal/read-tags.js";
 import { memo, useState } from "react";
 import {
   act,
@@ -8,7 +9,13 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
-import { createRpcQueryHooks } from "../../internal/rpc-query-host.js";
+import { invalidateTags, pluginTagScope } from "@bb/query-tags";
+import {
+  createRpcQueryHooks,
+  RPC_READ_TIMEOUT_MS,
+  watchRpcStream,
+  type RpcQueryHost,
+} from "../../internal/rpc-query-host.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
@@ -27,6 +34,60 @@ import { renderSlot } from "../app.js";
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+it("tracks RPC refresh scopes without scanning the cache on unrelated updates", () => {
+  vi.useFakeTimers();
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { queryKeyHashFn: (key) => "custom:" + JSON.stringify(key) },
+    },
+  });
+  const cache = queryClient.getQueryCache();
+  const hooks = createRpcQueryHooks(() => ({
+    pluginId: "demo",
+    queryClient,
+    call: vi.fn(),
+    subscribe: vi.fn(),
+  }));
+  const read = { pluginId: "demo", method: "items", input: { keys: ["a"] } };
+  const view = renderHook(() => [
+    hooks.experimental_useRpcRefresh(read).isRefreshing,
+    hooks.experimental_useRpcRefresh({ ...read, keyed: true }).isRefreshing,
+    hooks.experimental_useRpcRefresh().isRefreshing,
+  ]);
+  const scans = vi.spyOn(cache, "findAll");
+  function update(
+    pluginId: string,
+    input: object,
+    fetchStatus: "fetching" | "idle",
+  ) {
+    act(() => {
+      const queryKey = ["plugin-rpc", pluginId, read.method, input];
+      cache
+        .build(queryClient, queryClient.defaultQueryOptions({ queryKey }))
+        .setState({ fetchStatus });
+      vi.advanceTimersByTime(1);
+    });
+  }
+  update("other", read.input, "fetching");
+  expect(view.result.current).toEqual([false, false, false]);
+  expect(scans).not.toHaveBeenCalled();
+
+  update("demo", { keys: ["b"] }, "fetching");
+  expect(view.result.current).toEqual([false, false, true]);
+  scans.mockClear();
+  update("demo", { keyed: true }, "fetching");
+  expect(view.result.current).toEqual([false, true, true]);
+  update("demo", read.input, "fetching");
+  expect(view.result.current).toEqual([true, true, true]);
+  update("demo", { keyed: true }, "idle");
+  expect(view.result.current).toEqual([true, true, true]);
+  update("demo", read.input, "idle");
+  expect(view.result.current).toEqual([false, false, true]);
+  expect(scans.mock.calls.some(([filter]) => filter?.exact)).toBe(false);
+  update("demo", { keys: ["b"] }, "idle");
+  expect(view.result.current).toEqual([false, false, false]);
 });
 
 it("updates selected load state without rendering unchanged rows again", async () => {
@@ -325,6 +386,63 @@ it(
     }
   },
 );
+it("targets ordinary and keyed V1 hooks by the same exact identity as a state watch", async () => {
+  const queryClient = new QueryClient();
+  const contract = defineRpcContract({
+    rows: {
+      input: z.object({ keys: z.array(z.string()) }),
+      output: z.record(z.string(), z.number()),
+      keyTags: () => ["shared"],
+    },
+    value: { input: z.string(), output: z.string(), tags: () => ["shared"] },
+  });
+  const call = vi.fn(async (_id: string, method: string, input: unknown) => {
+    if (method === "value") return input;
+    return Object.fromEntries(
+      (input as { keys: string[] }).keys.map((k) => [k, 1]),
+    );
+  });
+  const host = {
+    queryClient,
+    pluginId: "owner",
+    subscribe: () => () => {},
+    call,
+  };
+  const hooks = createRpcQueryHooks(() => host);
+  const observer = renderHook(() => [
+    hooks.experimental_useRpcQuery({ contract, method: "value", input: "x" })
+      .data,
+    hooks.experimental_useRpcQuery({ contract, method: "value", input: "y" })
+      .data,
+    hooks.experimental_useRpcKeyedQuery({
+      contract,
+      method: "rows",
+      keys: ["a", "b"],
+    }).data,
+  ]);
+  try {
+    await waitFor(() =>
+      expect(observer.result.current).toEqual(["x", "y", { a: 1, b: 1 }]),
+    );
+    call.mockClear();
+    await act(() =>
+      invalidateTags(queryClient, pluginTagScope("owner"), [
+        readTag("value", "x"),
+        readTag("rows", "b"),
+      ]),
+    );
+    expect(call.mock.calls.map(([, method, input]) => [method, input])).toEqual(
+      [
+        ["value", "x"],
+        ["rows", { keys: ["b"] }],
+      ],
+    );
+  } finally {
+    observer.unmount();
+    queryClient.clear();
+  }
+});
+
 it("retains plain and keyed watched reads until their consumers disable them", async () => {
   const client = new QueryClient();
   const releases: ReturnType<typeof vi.fn>[] = [];
@@ -636,4 +754,179 @@ it("keeps cached rows on screen while a keyed hook is disabled and re-enables wi
     probe.unmount();
     client.clear();
   }
+});
+
+it("abandons a keyed read whose response never arrives and rereads for changes it absorbed", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let value = 1;
+  const signals: (AbortSignal | undefined)[] = [];
+  let lose = false;
+  const host = {
+    pluginId: "demo",
+    queryClient: client,
+    subscribe: () => () => {},
+    call: (
+      _plugin: string,
+      _method: string,
+      input: unknown,
+      signal?: AbortSignal,
+    ) => {
+      signals.push(signal);
+      if (lose) {
+        lose = false;
+        return new Promise<never>(() => {});
+      }
+      const { keys } = input as { keys: string[] };
+      return Promise.resolve(
+        Object.fromEntries(keys.map((key) => [key, value])),
+      );
+    },
+  };
+  const contract = defineRpcContract({
+    rows: {
+      input: z.object({ keys: z.array(z.string()) }),
+      output: z.record(z.string(), z.number()),
+      keyTags: (key) => [`row:${key}`],
+    },
+  });
+  const hooks = createRpcQueryHooks(() => host);
+  const probe = renderHook(() =>
+    hooks.experimental_useRpcKeyedQuery({
+      contract,
+      method: "rows",
+      keys: ["a"],
+    }),
+  );
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(probe.result.current.data).toEqual({ a: 1 });
+    lose = true;
+    void invalidateTags(client, pluginTagScope("demo"), ["row:a"]);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(signals).toHaveLength(2);
+    value = 2;
+    void invalidateTags(client, pluginTagScope("demo"), ["row:a"]);
+    await act(() => vi.advanceTimersByTimeAsync(RPC_READ_TIMEOUT_MS - 1));
+    expect(signals).toHaveLength(2);
+    expect(probe.result.current.data).toEqual({ a: 1 });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(3);
+    expect(probe.result.current.data).toEqual({ a: 2 });
+  } finally {
+    probe.unmount();
+    client.clear();
+  }
+});
+
+function streamHost({
+  unwatched = vi.fn(),
+  call = vi.fn<RpcQueryHost["call"]>(async () => 1),
+  watch = vi.fn<NonNullable<RpcQueryHost["watch"]>>(() => unwatched),
+} = {}) {
+  const released = vi.fn();
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  const host = {
+    pluginId: null,
+    queryClient,
+    call,
+    subscribe: () => released,
+    watch,
+  } satisfies RpcQueryHost;
+  return { host, released, unwatched };
+}
+const total = {
+  pluginId: "tasks",
+  method: "total",
+  input: { list: "all" },
+  schema: { input: z.object({ list: z.string() }), output: z.number() },
+};
+const batch = {
+  pluginId: "tasks",
+  method: "batch",
+  input: { keys: ["one", "one", "two"] },
+  keyed: true,
+  schema: {
+    input: z.object({ keys: z.array(z.string()) }),
+    output: z.unknown(),
+  },
+};
+
+it("shares one read between followers in different plugins, and watches it for each", async () => {
+  const { host, released, unwatched } = streamHost();
+  const [first, second] = [new AbortController(), new AbortController()];
+  const publish = vi.fn();
+  await watchRpcStream(host, total, first.signal, publish);
+  await watchRpcStream(host, total, second.signal, publish);
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+  expect(publish).toHaveBeenCalledWith({ status: "ready", data: 1 });
+  expect(host.call).toHaveBeenCalledOnce();
+  expect(host.watch.mock.calls).toEqual([
+    ["tasks", "total", { input: total.input }],
+    ["tasks", "total", { input: total.input }],
+  ]);
+  first.abort();
+  expect(unwatched).toHaveBeenCalledOnce();
+  await invalidateTags(host.queryClient, pluginTagScope("tasks"), [
+    readTag("total", total.input),
+  ]);
+  expect(host.call).toHaveBeenCalledTimes(2);
+  second.abort();
+  expect(unwatched).toHaveBeenCalledTimes(2);
+  expect(released).toHaveBeenCalledTimes(2);
+  await invalidateTags(host.queryClient, pluginTagScope("tasks"), null);
+  expect(host.call).toHaveBeenCalledTimes(2);
+});
+
+it("watches each key of a followed batch once, and refreshes the batches that have a key", async () => {
+  const call = vi.fn(async () => ({}));
+  const { host, unwatched } = streamHost({ call });
+  const owner = new AbortController();
+  await watchRpcStream(host, batch, owner.signal, vi.fn());
+  await watchRpcStream(
+    host,
+    { ...batch, input: { keys: ["two", "three"] } },
+    owner.signal,
+    vi.fn(),
+  );
+  await waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+  expect(host.watch.mock.calls).toEqual([
+    ["tasks", "batch", { key: "one" }],
+    ["tasks", "batch", { key: "two" }],
+    ["tasks", "batch", { key: "two" }],
+    ["tasks", "batch", { key: "three" }],
+  ]);
+  const refresh = (key: string) =>
+    invalidateTags(host.queryClient, pluginTagScope("tasks"), [
+      readTag("batch", key),
+    ]);
+  await refresh("three");
+  expect(call).toHaveBeenCalledTimes(3);
+  await refresh("two");
+  expect(call).toHaveBeenCalledTimes(5);
+  owner.abort();
+  expect(unwatched).toHaveBeenCalledTimes(4);
+});
+
+it("lets go of the keys it already watches when watching another one fails", async () => {
+  const unwatched = vi.fn();
+  const watch = vi.fn<NonNullable<RpcQueryHost["watch"]>>(
+    (_plugin, _method, read) => {
+      if ("key" in read && read.key === "two") throw new Error("Cannot watch");
+      return unwatched;
+    },
+  );
+  const { host, released } = streamHost({ watch });
+  const { signal } = new AbortController();
+  await expect(watchRpcStream(host, batch, signal, vi.fn())).rejects.toThrow(
+    "Cannot watch",
+  );
+  expect(unwatched).toHaveBeenCalledOnce();
+  expect(released).toHaveBeenCalledOnce();
+  expect(host.call).not.toHaveBeenCalled();
 });

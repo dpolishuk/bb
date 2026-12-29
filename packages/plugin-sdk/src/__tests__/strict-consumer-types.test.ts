@@ -49,7 +49,7 @@ function consumerDiagnostics(compilerOptions: ts.CompilerOptions): string[] {
 }
 
 describe("published plugin SDK declarations in strict consumers", () => {
-  it("accept zod schemas as RPC contract schemas under exactOptionalPropertyTypes", () => {
+  it("accept zod contracts under exactOptionalPropertyTypes", () => {
     expect(
       consumerDiagnostics({
         target: ts.ScriptTarget.ES2022,
@@ -57,7 +57,7 @@ describe("published plugin SDK declarations in strict consumers", () => {
         moduleResolution: ts.ModuleResolutionKind.NodeNext,
         strict: true,
         exactOptionalPropertyTypes: true,
-        skipLibCheck: true,
+        skipLibCheck: false,
         noEmit: true,
         types: [],
       }),

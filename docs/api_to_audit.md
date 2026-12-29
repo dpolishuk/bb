@@ -1,6 +1,6 @@
 # APIs To Audit
 
-Every public plugin API member ships with an `experimental_` prefix and an
+New public APIs of `@get-bb/plugin-sdk` ship with an `experimental_` prefix and an
 entry here (see [AGENTS.md](../AGENTS.md), "CLI And Plugin API"). Each entry
 summarizes the API, names where its behavior is documented, and lists what
 must be settled before the prefix drops. Stabilizing means auditing the entry,
@@ -13,6 +13,20 @@ question.
 [provider-plugin-api.md](provider-plugin-api.md) /
 [provider-bridge-protocol.md](provider-bridge-protocol.md). An entry without
 a "Docs:" line has no owning doc, so it keeps the essential contract itself.
+
+`@get-bb/plugin` has no prefix. A bb service that is not settled yet goes in
+`@get-bb/plugin/bb-only` under a plain name, with an entry here.
+
+## Service graph in `plugins.list()`
+
+`bb.sdk.plugins.list()` can return a `context` for a plugin whose server entry uses
+`@get-bb/plugin`: its `state` (`active`, `waiting` or `standby`) and the names of the
+services that it `provides`, `requires` and has `missing`. It holds no values,
+members or arguments. Older servers and V1 entries leave it out. `bb plugin graph`
+shows the same. It is for finding problems, and it does not prove that a plugin
+works.
+
+Docs: distribution.md. Audit who can see the names of services, and for how long.
 
 ## Navigation panel query (`experimental_search`)
 
@@ -295,6 +309,11 @@ customizations, as before the move; @-mentions of the draft's own
 attachments are the composer's, since it holds the draft, so bb's mention
 search returns none.
 
+Voice hands the recording bar an `ExperimentalVoiceLevels` reader, not the
+microphone `MediaStream`: the iOS app records natively and the page never has
+a stream, so bb's waveform and silence warning read the same levels whichever
+side records.
+
 `apps/app/src/components/promptbox/composer-contract.test.tsx` is the
 contract table: bb's composer and a minimal textarea composer
 (`apps/app/src/test/fixtures/minimal-composer.tsx`, public SDK only) each run
@@ -362,7 +381,12 @@ Docs: `frontend-hooks-and-ui.md`.
 Before stabilization, verify split panes, side chat, inline queued-message
 editing, palette invocation from each, plugin reload, and rebinding.
 
-## `settingsSection.experimental_page`
+## `settingsSection.experimental_page` and `experimental_access`
+
+`experimental_page: "people"` mounts a section on Settings → People, and
+`experimental_access: "everyone"` shows a section to people other than the owner
+of a bb. Without it only the owner sees it, on whichever page it is. Callers:
+bb's own Share and Push notifications plugins.
 
 `experimental_page: "mobile"` mounts a plugin settings section only on
 Settings → Mobile, and only when that plugin owns the selected access
@@ -694,7 +718,8 @@ panes need the focused pane's page or every pane's.
 `key`, compared the way bb compares keys for its own and plugins' keybindings.
 The caller checks modifiers. Letter, digit and punctuation keys match by
 physical position (`event.code`) when the layout types a non-Latin character
-there (or, with Alt held, anything but an ASCII letter or digit); otherwise
+there (or, with Alt held, anything but an ASCII letter or digit; on macOS,
+any key with Option held, because Option remaps the character); otherwise
 they match the typed character with Shift removed from US punctuation, so
 Latin layouts such as Dvorak and AZERTY keep their own letters. Without Alt,
 the typed character also matches, which keeps shortcuts saved under a
@@ -726,8 +751,11 @@ the active layout's characters (`navigator.keyboard.getLayoutMap()`).
 `bb.rpc.register` accepts `experimental_discoverable` and
 `experimental_description` options, and method definitions accept
 `experimental_description`. A discoverable method publishes its wire schemas
-(Standard JSON Schema) and description. Discovery does not change RPC
-authorization or dispatch.
+(Standard JSON Schema) and description. As of SDK 0.6.270, the host can
+also export synchronous Valibot schemas via @valibot/to-json-schema.
+Audit unsupported actions and version skew before stabilization. The lower-level
+`plugins.callRpc` output schema requires only a synchronous `parse` method.
+Discovery does not change RPC authorization or dispatch.
 `bb.sdk.plugins.experimental_discoverRpc({ pluginId?, method?, signal? })`
 lists the published methods of loaded plugins. Methods disappear on unload, so
 callers handle the race between discovery and invocation. The fake host
@@ -829,6 +857,25 @@ plugins' memory make the token a meaningful boundary for third-party plugins.
 bb account relies on it to keep `/api/connect/` requests, credential reads,
 refused-credential reports, and credential adoption to the connect plugin.
 
+## RPC user (`ExperimentalPluginRpcHandlerContext.experimental_user`)
+
+Every `bb.rpc.register` handler receives `experimental_user: { id }`, the bb
+user the call acts for. The server resolves it once per request
+(`getRequestUser` in `apps/server/src/request-context.ts`): a signed-in
+device's credential owner, the creator of a verified agent's thread
+(`BB_THREAD_TOKEN`), and otherwise the owner, which is also who plugin calls
+and bb's own calls (machine revoke, server-move status) act for. Git plugin
+reads during a commit act for the committing request's user. A personal bb
+has a single user, created by migration as the owner.
+
+Docs: `backend-sdk.md`, `backend-events.md`.
+
+Before stabilizing, audit whether the user should carry more than an id (a
+display name, a role) once a second person can sign in, whether a plugin
+calling `bb.sdk` on a user's behalf should be able to pass that user on
+instead of acting for the owner, and whether HTTP routes and agent tools need
+the same identity. No plugin reads it yet.
+
 ## RPC cancellation (`ExperimentalPluginRpcHandlerContext.experimental_signal`)
 
 Every `bb.rpc.register` handler receives an `experimental_signal` that aborts
@@ -872,6 +919,12 @@ Before stabilizing, audit it together with the RPC handler signal: whether
 every host-called handler should take one typed context with the signal, and
 whether a deadline belongs next to it.
 
+## `bb.http.experimental_caller(context)`
+
+Reports the caller of a plugin HTTP route from the same resolved request access core uses for authorization. It does not authenticate requests by itself or expose the underlying credential. The result is `{ kind: "owner", serverHostId }` (including open access when sign-in is optional; the ID identifies the server's local daemon, **not** the owner's device, and is null when the daemon's identity file is absent or unreadable), `{ kind: "machine", hostId }`, or `{ kind: "other" }` (including anonymous and OAuth). Direct machine requests use the verified host key. A trusted Connect verdict uses the unique non-destroyed host enrolled with the gate machine ID. Missing or ambiguous enrollment gives a machine with a null host ID, never an owner.
+
+Before stabilizing, audit whether scoped OAuth clients need a distinct identity, and whether a nullable host ID should be a separate unmapped-machine variant. Docs: `backend-events.md`.
+
 ## `bb.http.experimental_websocket`
 
 Registers an exact-path WebSocket upgrade in the plugin's
@@ -892,6 +945,84 @@ Docs: `backend-events.md`, `testing.md`.
    need a distinct disposal reason.
 5. Confirm the callback error policy should keep the socket open after an
    isolated message-handler failure.
+
+## `bb.agents.experimental_contributeMcpServers` (`ExperimentalPluginMcpServer`)
+
+Registers one synchronous callback per plugin that returns up to 16 HTTP MCP
+servers for a thread's agent session, from the context `configure` gets. A
+server is `{ name, route | url, headers? }`: `route` names one of the plugin's
+own `bb.http.route` paths and bb builds the address the agent's machine uses
+(through the daemon's authenticated connection when the machine is remote);
+`url` is used as written. The servers travel in `thread.start` and
+`turn.submit`, and the runtime hands them only to a bridge whose handshake
+declares `mcpServers: { http: true }`: Claude Code, Codex, and ACP agents
+that declare HTTP MCP. Names conflict in plugin-id order. The gateway plugin
+(`plugins/mcp-gateway/src/native.ts`) is the first user.
+
+Docs: `backend-cli-agents.md`; bridge side in
+[provider-bridge-protocol.md](provider-bridge-protocol.md), "Contributed MCP
+servers".
+
+**Audit before stabilizing.**
+
+1. Decide whether the callback should be asynchronous, so a plugin can mint or
+   fetch a credential per resolution, and whether it then needs a timeout like
+   `contributeEnv`.
+2. Decide how a header credential is renewed for a session that outlives it.
+   Today a running session keeps its headers, and the plugin must return a
+   stable value or Claude Code restarts the session on resume.
+3. Confirm that a plugin decides per `context.provider.id` whom to serve, or
+   add a declared way to ask "does this provider take MCP servers" before the
+   callback runs.
+4. Decide whether a contributed server should say how its tools are approved
+   (today each agent's own permission flow applies) and how long a call may
+   take (Codex gets a fixed 900 seconds).
+
+## `bb.agents.experimental_registerToolSource` (`ExperimentalPluginToolSource`)
+
+Registers one source per plugin of tools that differ per thread. `list` runs
+where `configure` runs, with the same context, and returns
+`{ tools, namespaces? }`: up to 128 `{ name, description, inputSchema,
+namespace? }` and up to 128 `{ name, description }` namespaces, where a tool's
+`namespace` names one of them; `execute(name, params, ctx)` runs a call. The
+tools join the thread's dynamic tools, and bb remembers per thread which plugin
+listed which name (a bounded map in the server), so a call reaches the plugin
+that offered it. A name a registered tool or an earlier source already uses is
+left out and logged, and so is an entry that breaks a rule, `plugins` (bb
+harness's own namespace), and a namespace an earlier source (by plugin id)
+already listed, with its tools.
+
+For prompt caching, the result is the same bytes for the same listing: bb sorts
+source tools by namespace, then name, and namespaces by name; a namespace's
+description is collapsed to one line and cut at 120 characters. Namespaces
+reach only agents in the bb server, as each tool's `namespace` and as
+`dynamicToolNamespaces` on the server bridge (also the namespaces with no tool
+right now): bb harness names each namespace in its prompt and finds its tools
+on demand, so a tool that changes inside a namespace changes no prompt text.
+Every source tool carries `mcpFallback: { plugin }` on the wire, and the
+runtime leaves it out of a session that also has that plugin's MCP server
+attached ("never both"). The gateway plugin (`plugins/mcp-gateway`) is the
+first user.
+
+**Audit before stabilizing.**
+
+1. Decide whether `list` should be asynchronous, like `contributeEnv` with a
+   timeout, so a source can fetch its catalog on the thread-start path rather
+   than from a cache.
+2. A call that arrives after a server restart and before the thread's tools are
+   resolved again fails as an unknown tool, because the routes live in memory.
+   Decide whether to persist them or resolve on demand.
+3. A machine daemon older than this field ignores `mcpFallback` and gives an
+   agent both the MCP server and the tools. Decide whether that needs a
+   protocol version.
+4. Decide whether arguments should be checked against `inputSchema` before
+   `execute`, as `registerTool` does for a zod schema.
+5. Confirm plugin-id order is the right conflict policy and whether a dropped
+   server should reach the thread's timeline instead of the log.
+6. Decide whether stdio servers, or servers that need OAuth through the
+   agent, belong in the same shape.
+7. Decide whether server-placed providers (bb harness) should receive the
+   servers once they have an MCP client.
 
 ## `bb.providers.experimental_contributeEnvHealth`
 
@@ -2096,6 +2227,48 @@ sends nothing for non-public plugins or when usage data is off. Each plugin's
 use is sent at most once per day. Forks of these plugins inherit the call, so
 removing it later means leaving a no-op stub.
 
+## `bb.internal_DO_NOT_USE_database`
+
+Internal to plugins that ship with bb, which reach it as the experimental
+service `Database` from `@get-bb/plugin/bb-only/tables`. It opens the plugin's own
+tables in bb's database. Any other plugin gets an error and uses `Storage`.
+
+**Audit before stabilizing.** Let the rollback of a plugin update restore
+shared tables, decide what removing a plugin does with its tables (bb keeps
+them, like the plugin's other data), and decide whether Drizzle's types may be
+part of the stable API.
+
+## `bb.internal_DO_NOT_USE_onThreadWrite`
+
+Internal to plugins that ship with bb, which reach it as the events of the
+experimental service `ThreadWrites` from `@get-bb/plugin/bb-only/tables`. A listener
+runs in the transaction that saves a message or rewinds a thread. Any other
+plugin gets an error and uses the events of `Threads`.
+
+**Audit before stabilizing.** Decide whether a slow listener of an installed
+plugin may hold up every write in bb, and whether a plugin needs a way to catch
+up with what happened while it was off.
+
+## `bb.internal_DO_NOT_USE_people`
+
+Internal: who uses this bb, and what the caller may do. The service `People`
+from `@get-bb/plugin` is the public way to it and its only caller. bb's own
+routes use the same check (`services/access/access-check.ts`).
+
+**Audit before stabilizing.** Nothing to stabilize here. `People` is stable, and
+this member goes away with the V1 API.
+
+## `bb.internal_DO_NOT_USE_terminalShells`
+
+Internal to bb's bundled Terminals plugin, which reaches it as the experimental
+service `TerminalShells` from `@get-bb/plugin/bb-only`. bb runs the
+shells and decides what happened to them; the plugin keeps the list. The plugin
+connects its list once, gets the terminals of an older bb, and from then on
+opens, closes and types into shells through it.
+
+**Audit before stabilizing.** Decide whether another plugin may keep the list,
+and drop the import of older terminals once the old table is gone.
+
 ## `bb.server.experimental_tunnelMarker`
 
 Returns `{ header, value }`: the header name (`x-bb-tunnel-marker`) and a
@@ -2103,7 +2276,8 @@ Returns `{ header, value }`: the header name (`x-bb-tunnel-marker`) and a
 bb and tunnels what it admits to `loopbackBaseUrl` stamps it on every request
 it forwards. The server honours the `x-bb-gate-*` verdict only on requests
 carrying the current value: `x-bb-gate-auth: session` is the owner's browser,
-`machine` an enrolled machine (with `x-bb-gate-machine-id`), and `oauth` an
+`machine` an enrolled machine (with `x-bb-gate-machine-id`), `account` somebody else's
+bb account (with `x-bb-gate-account-id`), and `oauth` an
 OAuth client (with `x-bb-gate-oauth-scope`); a marked request without one of
 these is signed out. From every other request the server deletes the marker
 and every gate header before any handler or plugin sees them, so a gate
@@ -2116,9 +2290,23 @@ forwards (never on shared-port streams), while `@bb/tunnel-client` replaces any
 client-supplied copy.
 
 **Audit before stabilizing.** Whether the gate header vocabulary (`session`,
-`machine`, `oauth`, the machine id and scope headers) is the contract other
+`machine`, `account`, `oauth`, the machine id and scope headers) is the contract other
 tunnel plugins should target, whether two gates may run at once, and whether
 the value should rotate while the server runs.
+
+## `bb.server.experimental_tunnelAccounts`
+
+Returns `{ accountIds, acceptsJoins }`: the bb accounts of the people who use
+this bb besides its owner, and whether there is an open invite. A plugin that
+runs a gate in front of bb sends the whole list to it on connecting and on
+`people/changed`. The gate then lets these accounts through, and any account to
+the join page while an invite is open. bb checks every request itself, so a
+gate with an old list opens nothing. Core path: `PeopleService.tunnelAccounts`
+(`apps/server/src/services/access/people-service.ts`). Caller: bb connect
+(`plugins/connect/src/gate-members.ts`).
+
+**Audit before stabilizing.** Decide it together with the tunnel marker, and
+whether other identity providers than bb accounts belong in the list.
 
 ## `bb.http.route` option `experimental_oauthScope`
 
@@ -3723,6 +3911,9 @@ renderers before stabilization.
 Registers `{ kind, component }` to render the expanded body of the plugin's
 own extension rows (`"<pluginId>/<name>"`), of `"tool"` rows from its
 providers, or of a `requestInput` form's history (`"<pluginId>/<rendererId>"`).
+`{ kind: "tool", ownsTool, component }` renders the rows of the plugin's own
+agent tools in any provider's thread (added for MCP Apps, BB-76); the row
+carries `callId`, the same id the tool's `execute` gets as `ctx.callId`.
 The row header stays host-rendered, and a crash falls back to the declarative
 base.
 
@@ -3753,6 +3944,12 @@ Docs: `frontend-renderer-slots.md`, `backend-cli-agents.md` (form rows),
    relies on a web-only upgrade.
 6. **Form rows.** Decide whether form and extension rows need distinct `kind`
    values.
+7. **Agent tool ownership is a claim.** `ownsTool` is answered by the
+   plugin's own frontend code; bb does not check the name against the
+   tools the plugin registered, because tool-source names are per thread and
+   the app has no list of them. A wrong claim only changes which body renders
+   (the first plugin by id wins). Decide whether rows should carry their
+   owning plugin from the server before stabilizing.
 
 ## `experimental_NewThreadComposer` (`@get-bb/plugin-sdk/app`)
 
@@ -4280,6 +4477,32 @@ global, other plugins' surfaces included; replacements receive
 4. **Two slots or one.** Confirm source and diff should stay separately
    replaceable rather than one "code renderer" registration.
 
+## `app.slots.experimental_terminalRenderer` (`@get-bb/plugin-sdk/app`)
+
+- **Surface:** `PluginAppSlots.experimental_terminalRenderer(registration)`, or
+  `ctx.shell.terminalRenderer.add` in `@get-bb/plugin`. The component gets
+  `ExperimentalTerminalRendererProps`.
+- **Purpose:** bb's own terminal is the bundled `plugins/terminals` plugin
+  (`bb--terminals`), built on this slot.
+- **Selection:** the shared exclusive-slot rule with `terminal.provider`.
+  The app has no terminal of its own: a saved `__builtin__` means the bundled one,
+  which also takes over when another plugin's terminal crashes.
+- **Core callers:** `apps/app/src/components/thread/terminal/TerminalHost.tsx`
+  mounts it in thread panels, on the New thread screen, in plugin panels and in
+  the setup guide's sign-in step.
+
+Docs: `frontend-renderer-slots.md`.
+
+**Audit before stabilizing.**
+
+1. **Where the connection lives.** `connect` is a prop, so only the plugin that
+   draws bb's terminals can use it. A plugin that shows a terminal in its own
+   panel would need it on the app's `Terminals` service.
+2. **Color names.** `ExperimentalTerminalAppearance.colors` uses xterm.js theme
+   names. Confirm that they suit another terminal library.
+3. **`tapFeedback`.** It is a general app ability. Decide whether it belongs on a
+   service instead.
+
 ## `app.slots.experimental_codeFenceRenderer` (`@get-bb/plugin-sdk/app`)
 
 Renders fenced code blocks of the claimed `languages` in assistant and
@@ -4329,6 +4552,36 @@ Docs: `frontend-renderer-slots.md`, `testing.md`.
 5. **Source visibility.** Decide whether BB should offer its own "view
    source" control for claimed fences instead of leaving it to each plugin.
 
+## `experimental_WideBlock` (`@get-bb/plugin-sdk/app`)
+
+Wraps a block so it can grow past the text column of the Markdown it sits
+in, the way bb's wide tables do. It grows up to 1100px and the room its
+nearest horizontally clipped ancestor leaves, centred on the column, or from
+the column's start edge where the surface sets
+`--md-wide-block-start-offset` (nested agent groups). `fit: "fill"` takes the
+full width, for iframes and charts with no natural width;
+`fit: "content"` sizes to the child with the column as its minimum, as a
+table does. Where the surrounding `MarkdownPreview` keeps blocks in the
+column (`wideBlockLayout="contained"`: user messages, reasoning) or outside
+Markdown entirely, the child renders at column width with horizontal scroll.
+The test harness renders a plain `<div data-wide-block>`.
+
+**Core callers.** The runtime member is core's `WideBlock`
+(`apps/app/src/components/ui/wide-block.tsx`), which draws every
+Markdown table (`fit: "content"`). The built-in `inline-vis` plugin wraps its
+HTML frames in it (`fit: "fill"`).
+
+Docs: `frontend-renderer-slots.md`.
+
+**Audit before stabilizing.**
+
+1. **Width cap.** The 1100px cap and the 2rem gutter are core constants.
+   Decide whether a caller should be able to ask for less, or for a fixed
+   width.
+2. **Scope.** It only grows inside a `MarkdownPreview` whose
+   `wideBlockLayout` is `"breakout"`. Decide whether plugin `Markdown`
+   previews and panels need the same behaviour.
+
 ## `experimental_useSidebarThreads` / `experimental_useSidebarThreadActions` (`@get-bb/plugin-sdk/app`)
 
 **Kept experimental (2026-08-22).** The hold was for a consumer, so item 4
@@ -4355,7 +4608,29 @@ doc covers three September 2026 additions:
 - `openNewThread({ hostId })`, unprefixed by request, preselects a machine for
   a new environment. `environmentId` takes priority.
 
+The read hook now also supports `experimental_paginateActive` with a `limit`
+(default 50 unpinned roots), returning continuation controls in
+`experimental_page` when the host experiment is on. It accepts
+`experimental_enabled` to defer loading and `experimental_projectFilter` for
+active reads scoped to a project or a parent/source relationship.
+
 Docs: `frontend-thread-list.md`.
+
+## `PluginSidebarThread.experimental_workEnvironmentIds` (`@get-bb/plugin-sdk/app`)
+
+Since SDK 0.6.255 each sidebar thread carries the environments it works in
+apart from `environment`: the list entry's `workEnvironmentIds` (ready ones
+first, then the newest), the same list `experimental_useThread` reports as
+`workEnvironmentIds`. A thread whose agent runs on the bb server has a null
+`environment` and works only in these, so row metadata keyed by environment
+(GitHub PR Status's badge) reads them for such threads. The list entry keeps
+it current through the `environment-changed` thread notification
+(`apps/server/src/services/threads/thread-work-environment-changes.ts`).
+
+Docs: `frontend-thread-list.md`, `frontend-pull-requests.md`. Before
+stabilization, decide whether the field should drop its prefix together with
+`ExperimentalThread.workEnvironmentIds`, and whether rows need each
+environment's branch and status inline rather than an id to resolve.
 
 **Audit before stabilizing.**
 
@@ -4373,11 +4648,10 @@ Docs: `frontend-thread-list.md`.
 3. **Unread semantics.** `isUnread` is plain read state, so it is true for
    child threads and running threads that `isUnreadDoneThread` excludes by
    design. Confirm that is the more useful primitive for a replaced list.
-4. **Scale.** Confirm one array of every thread is right at ten thousand
-   threads, versus a paged or windowed read. Unchanged threads keep their DTO
-   identity across refetches, but the host does not cap the array and plugin
-   lists are expected to window their rows. Decide whether that expectation
-   should be enforced by the contract before stabilizing.
+4. **Scale.** Benchmark opt-in root paging against full reads on large
+   sidebars before deciding whether to make paging the default. Unchanged
+   threads keep their DTO identity across refetches. Plugin lists should
+   still window their rows as more pages load.
 5. **Draft indicators.** Decided (#4025): `indicator` still never reports
    "draft" or "working-draft". A row composes it with
    `useSidebarThreadDraft(threadId)`, and a collapsed group with
@@ -4480,7 +4754,7 @@ shortcut hook.
    `useSidebarThreadDraftIds` and `useSidebarThreadRowStatuses` keep their
    identity while nothing changes, at ten thousand threads.
 
-## `app.slots.experimental_threadInfoRow` / `app.slots.experimental_threadInfoSection` / `experimental_THREAD_INFO_ROW_GROUPS` / `experimental_THREAD_INFO_SECTION_GROUPS` / `experimental_ThreadInfo` / `experimental_InfoSection` / `experimental_DetailRow` / `experimental_InfoList` / `experimental_InfoListRow` (`@get-bb/plugin-sdk/app`)
+## `app.slots.experimental_threadInfoRow` / `app.slots.experimental_threadInfoSection` / `experimental_THREAD_INFO_ROW_GROUPS` / `experimental_THREAD_INFO_SECTION_GROUPS` / `experimental_ThreadInfo` / `experimental_ThreadInfoEnvironmentRows` / `experimental_InfoSection` / `experimental_DetailRow` / `experimental_InfoList` / `experimental_InfoListRow` (`@get-bb/plugin-sdk/app`)
 
 A registration is `{ id, group, order?, component }`. The component receives
 `{ threadId, projectId, environment }` and mounts once per visible thread's Info
@@ -4499,7 +4773,21 @@ it. It shows a skeleton while the thread loads, "No thread details available."
 for a thread that is not found or failed to load, and otherwise the same text
 only when no row and no section rendered anything (a CSS `:has` check on `dt`
 and `[data-info-section]`, so emptiness follows what rendered, never core
-fields). The four other components are the Info tab's own building blocks:
+fields). `experimental_ThreadInfoEnvironmentRows` (props
+`ExperimentalThreadInfoProps`) draws only the rows in the `environment`,
+`pullRequest` and `git` groups, for the `environment` it is given
+(props `ExperimentalThreadInfoEnvironmentRowsProps`). With
+`omitRows` (`"environment"`, `"machine"`) it leaves out those of bb's own
+rows, for a caller whose headings already say what they say.
+`ThreadInfoRows` draws it between the rows of lower and higher groups, so a
+custom group that sorts between those three sorts around the block, not inside
+it. The Info tab draws the thread's own environment with it, and the Git
+plugin's Worktrees section draws each worktree of a thread without an
+environment with it, without the Environment row, since each worktree's
+heading names it, and without the Machine row when it groups worktrees by
+machine. Open question: whether the block should be a flag on a
+group rather than three named groups. The four other components are the Info
+tab's own building blocks:
 `experimental_InfoSection` (heading, count pill, collapse),
 `experimental_DetailRow` (label/value row with an optional icon),
 `experimental_InfoList` (the "N more" list), and `experimental_InfoListRow`. Inside a section slot,
@@ -5586,6 +5874,23 @@ Docs: `frontend-core-slots.md`.
    reload restoration and cross-client range updates under the existing tab
    policy.
 
+## `bb.experimental_serverAccess.listenOn`
+
+Opens bb's port on private IPv4 addresses of the server's computer, in place of
+the ones this plugin asked for before, and returns
+`{ permission, port, addresses, error }`. Core keeps the policy: it opens nothing
+until the user adds Local network (`localNetworkEnabled`) and Require sign-in is
+on, closes the ports and their connections as soon as either one is off or the
+plugin stops, and refuses an address that is not private. Requests arrive with
+the device's own address, so sign-in applies to them. While bb is bound to
+every interface it opens nothing extra and reports the addresses as they are.
+Caller: the bundled Local network plugin (`plugins/local-network`).
+
+Docs: `backend-machines.md`.
+
+**Audit before stabilizing.** Decide whether IPv6 and other private ranges
+belong here, and whether each plugin needs its own permission.
+
 ## `bb.experimental_serverAccess.recheck`
 
 Sends a payload-less system `config-changed` notification to connected
@@ -5616,22 +5921,23 @@ Every available provider is a route; there is no separate on/off, so a plugin
 stops offering its route by reporting it unavailable or needing setup. Each
 host holds a grant per provider, and the daemon session-open response and
 system configuration advertise the routes in the user's order (advertisement is
-behind the `serverRoutes` experiment; while it is off, routes are empty). Core's
-own Local network and Manual providers use the same ordering and advertisement
-path; Local network is added with `localNetworkEnabled` and Manual by setting
+behind the `serverRoutes` experiment; while it is off, routes are empty). The
+bundled Local network plugin and core's own Manual provider use the same
+ordering and advertisement path; Local network is added with `localNetworkEnabled` and Manual by setting
 `machineServerUrl`. With `serverRoutes` on, providers rank by route kind after
 the user's order; while it is off, they rank by the user's order, then the
 earliest-installed plugin, then Manual. New machines install on the first
 working route in that order, with `local-network` last. While a provider reports `available` with a
 `serverUrl`, core's Host and Origin guards admit that URL's origin, as they do
-for `BB_APP_URL` (plugin providers always; core's Local network and Manual
-routes only with `serverRoutes` on); core refreshes the set when configuration
+for `BB_APP_URL` (plugin providers always; Local network and core's
+Manual route only with `serverRoutes` on); core refreshes the set when configuration
 is read, on `recheck()`, and when plugins change. Core stores the set in
 `app_settings_values` (`serverAccessOrigins`) and restores it at startup,
 before plugins load, so the first request after a restart passes. A failed or
 timed-out check keeps the provider's address; a definite `setup-required` or
 `unavailable` answer, turning the route off, or disabling or removing the
-plugin drops it. Callers: the bb connect plugin (`relay`) and the Tailscale
+plugin drops it. Callers: the bundled Local network plugin
+(`local-network`), the bb connect plugin (`relay`) and the Tailscale
 official plugin (`plugins/tailscale`, `private-overlay`), whose Serve address
 is admitted this way.
 
@@ -6048,6 +6354,34 @@ Docs: `frontend-thread-list.md`.
 1. **Archived rows.** No plugin passes `archived` yet; confirm the archived
    glyph belongs on this component rather than in the archived list.
 
+## File openers by name (`PluginFileOpenerRegistration.experimental_filenames`, `experimental_matchFileName`) (`@get-bb/plugin-sdk`, `@get-bb/plugin-sdk/app`)
+
+`experimental_filenames` lets a `fileOpener` claim files by whole name
+(`Dockerfile`, `.env`) or by a pattern where `*` stands for any run of
+characters (`.env.*`, `Dockerfile.*`). Names match without regard to case;
+the collector lowercases them and rejects `/`, `\`, `.`, `..` and entries
+with nothing but `*`, so no opener can claim every file. A file whose name
+some opener claims is routed by name only: bb takes the most specific
+matching entry across every opener (an exact name, else the pattern with the
+most characters besides `*`), and that entry's claimants compete under the
+user's `fileOpener.byFilename` pick for it. Otherwise routing falls back to
+`extensions` and `fileOpener.byExtension` as before.
+
+`experimental_matchFileName(path, names)` is that choice as a pure function:
+the best entry of `names` for the file at `path`, or null. It lives in
+`packages/plugin-sdk/src/file-name-match.ts` and is exported from the root
+entry and `./app`.
+
+**Core callers.** It is the only implementation. Core's
+`getFileOpenerClaim` (`apps/app/src/lib/plugin-slot-resolvers.ts`) calls it
+for automatic routing and for both "Open with" menus (timeline file links and
+`ExperimentalFileLinkMenu`). The File Editor plugin calls it to pick a
+language for the names it claims, so its highlighting agrees with routing.
+
+**Audit before stabilizing.** Whether patterns need more than `*` (VS Code
+also has `?` and `{a,b}`), and whether a name claim should hide extension
+claimants from "Open with" rather than list them after it.
+
 ## `experimental_threadDisplayTitle` / `ExperimentalThreadDisplayTitleInput` (`@get-bb/plugin-sdk`, `@get-bb/plugin-sdk/app`)
 
 A pure function from `{ id, title, titleFallback }` to the title bb shows for
@@ -6283,7 +6617,8 @@ accepted user prompt newest first, each with `id`, `createdAt`, `input`,
 `projectId`, `threadId`, and `scope` (`"project"` for a prompt that started
 a top-level thread, `"thread"` for a follow-up). `limit` is a number or a digit string (default 100, max 1000).
 A page can be short while `nextCursor` is set, because unparseable rows are
-skipped. The same route backs `bb prompt-history list`.
+skipped. The same route backs `bb prompt-history list`. The bundled Prompt history
+plugin answers it; with that plugin off, the call fails with `not_configured`.
 
 Before stabilization, audit whether `limit` should be a number only, whether the cursor format needs versioning, whether project or thread filters belong on this call rather than on `projects.promptHistory` and `threads.promptHistory`, and whether skipped rows should fill the page.
 
@@ -6738,8 +7073,10 @@ own value, so plugins built against the old constant keep working.
 
 ## Unified tabs (`experimental_tab`)
 
-- **Surface:** `app.slots.experimental_tab`, `ExperimentalTabRegistration`, `ExperimentalTabContext`, `ExperimentalTabReference`, `ExperimentalTabTargetReference`, `ExperimentalThreadActionTabProps`, `ExperimentalThreadTabActionContext`, and `ExperimentalPanelController`. Context is thread (`threadId`, plus `environment: { id } | null` taken straight from the thread, null only without one; `ExperimentalThreadTabProps`) or an owned navigation panel (`panelId`, component `subPath`). Thread tabs read anything else about the environment themselves and own its loading and failure; the Git plugin's Diff tab does both through its `bb--git` status read. Availability is fixed or action. Only actions accept `run`, default `params` and per-open persisted params/title; fixed tabs retain validated session targets. `tooltip` defaults to title and layout is padded or flush.
+- **Surface:** `app.slots.experimental_tab`, `ExperimentalTabRegistration`, `ExperimentalTabPresentation`, `ExperimentalTabContext`, `ExperimentalTabReference`, `ExperimentalTabTargetReference`, `ExperimentalThreadActionTabProps`, `ExperimentalThreadTabActionContext`, and `ExperimentalPanelController`. Context is thread (`threadId`, plus `environment: { id } | null` taken straight from the thread, null only without one; `ExperimentalThreadTabProps`) or an owned navigation panel (`panelId`, component `subPath`). Thread tabs read anything else about the environment themselves and own its loading and failure; the Git plugin's Diff tab does both through its `bb--git` status read. Availability is fixed or action. Only actions accept `run`, default `params` and per-open persisted params/title; fixed tabs retain validated session targets. `tooltip` defaults to title and layout is padded or flush.
 - **Behavior:** one registry and destination dispatcher serve thread fixed, thread action, navigation-page fixed and navigation-page action tabs. `useVisible` runs inside plugin scope/crash isolation for the current context. It hides a destination or launcher without removing saved fixed identity/order or already-open action instances. Action params deduplicate instances; fixed tabs have one identity and cannot close. Every opener goes through the surface's panel controller (see Panel controller), including the retired `openFixedTab`, `experimental_openTab`, action `openPanel` and `openThreadPanel`. New-thread-screen actions retain their project-context API and use the same action-opening implementation.
+- **Open instances:** an action tab may declare `usePresentation(props)`, a hook bb runs for every open instance to get a live `title`, `status` and `icon`, and `onClose(props)`, which runs after the user or `closeTab` closes an instance. A rejected `onClose` puts the tab back where it was; tabs with one are not offered by "Reopen closed tab". `openTab({ key })` identifies an instance by key instead of params: the same key updates the open tab's params and title. The key is part of the tab's saved `id`, so the stored tab shape is unchanged. Hosts: `PluginTabPresentations.tsx` and `plugin-tab-close.ts` in `apps/app/src/components/plugin`. The same hosts serve the New thread screen, whose own actions take `key` only. Tests: the panel controller contract. Next: the Terminals plugin's tabs. Stabilization: whether a live title should be saved, and whether bb should also run `onClose` when a thread is deleted.
+- **Tabs for every side panel:** `context: { kind: "panel" }` (action only) registers one tab for threads, the New thread screen and every plugin's pages. Its members receive `{ surface: ExperimentalPanelSurface }` (`ExperimentalPanelTabProps`): the panel's kind and ids plus `location` (`ExperimentalPanelLocation`), where new work started there should run. The saved tab names only plugin and action id, so the collector rejects a `panel` tab that shares its id with another action tab of the plugin. `launcher` (`ExperimentalTabLauncher`, any action tab) gives the New tab row a command's shortcut and a trailing component. `pluginPanelSurface` in `PluginTabs.tsx` builds the surface; the panel controller contract runs a `panel` tab on all three screens. Stabilization: move `experimental_newThreadPanelAction` onto it, and decide whether `location` belongs on thread tabs too.
 - **Compatibility:** `threadPanelAction`, `PluginThreadPanelActionRegistration`, `PluginThreadPanelProps`, `PluginThreadPanelActionContext`, `navPanel.fixedTabs`, `PluginFixedTabRegistration` and `PluginFixedTabDeclaration` are removed from public source typings by explicit product decision. Runtime adapters in the registration collector remain for published bundles and Git-source install/update builds: 92 marketplace repositories use `threadPanelAction`, 15 use `fixedTabs`. Legacy optional icons, unknown fields and older fixed-tab owner shapes are accepted; malformed entries warn/skip rather than crashing the plugin. `bb-plugin-build` emits migration warnings with replacement examples and the authoring migration link. Server install/rebuild paths copy warnings into the plugin log; warnings never block install or update. The runtime export manifest continues to expose existing SDK functions. Remove adapters only after known callers have migrated.
 - **Persistence and automation:** thread fixed entries use `{id, kind: 'plugin-fixed', pluginId, tabId}` through SDK `threads.tabs.get/update` and CLI `bb thread tabs show/set`, with revision checks. Existing `plugin-page-fixed` and `plugin-panel` action entries/params keep their IDs and storage keys. Selection is client-local. Legacy core Info/Diff kinds, active selections and split IDs convert without reordering; server entries rewrite through the revision-checked queue. Split restoration waits for registration/visibility readiness.
 - **Core callers:** Info registers as thread + fixed from the core contribution `apps/app/src/core-contributions/thread-info.tsx`, with `component: experimental_ThreadInfo`, and uses the shared content host, visibility, descriptor and open paths; its body reads only the tab props and public members (see the Info rows entry). Diff is the Git plugin's thread + fixed registration (`plugins/git/app.tsx`), which keeps its shortcut, file/commit navigation and review state. Docs, GitHub, Side Chat, Tasks, Workflows and the `examples/plugins/thread-chat-demo` example use the unified registration.
@@ -6928,3 +7265,44 @@ Before stabilization, decide whether the classification rules (chassis, battery,
 graphical session) belong to the server or should be a provider hook, whether
 `os` should name the marketing version (macOS "Tahoe"), and whether other
 attention kinds (cleanup failure) should be muted per machine too.
+
+## Who may use something of a plugin (`experimental_access`, `experimental_readers`)
+
+The V1 forms of what the plugin API calls `access`. `experimental_access` on an RPC
+method, a command, an agent tool, a mention provider and an HTTP route says who
+besides the owner may use it. Without it, only the owner can. `experimental_readers`
+of `agents.contributeInstructions` says who else can ask the agent for its
+instructions: it is left out while that is only the owner. The test harness has
+`experimental_people` to call a plugin as somebody else.
+
+Docs: `several-people.md` in the plugin authoring skill, decision 25 in
+`docs/plugin-sdk-framework/decisions.md`.
+
+Core callers: every contract of the new plugin API goes through it, and bb's own
+plugins.
+
+Before stabilization, decide whether V1 plugins need this at all: a plugin can move
+to the new API instead, where these words are stable.
+
+## Sharing a bb (`bb.sdk.experimental_people`, service `Sharing`, `people/changed`)
+
+What an owner or an Admin does to share a bb: invites, roles, private places, who is
+here, the log of who gave whom access, and who may use a machine or a plugin. The new
+plugin API has it as the experimental service `Sharing`. Plugins that only want to
+know who the caller is use `People`, which is stable and small on purpose.
+
+`writeNote` writes to the people in a thread without starting its agent. `questions`
+lists what agents wait for, and whose message each question is about.
+
+A plugin's form also says who answered it: `experimental_personId` on the submitted
+result of `bb.ui.requestInput`, and `personId` on that of `ctx.interactions.request`.
+A plugin that sends the answer on needs it, or the answer counts as the owner's.
+
+Docs: `bb guide people` (`packages/templates/src/templates/bb-guide-people.md`).
+
+Core callers: `bb people`, and bb's own Share plugin, which is the page People, the
+share dialog, the box to write to people and the faces in the sidebar.
+
+Before stabilization, decide whether outside plugins should give access at all, or
+only open bb's own share dialog. What a plugin calls here runs with the rights of
+whoever made the call, so it can't give more than that person could.

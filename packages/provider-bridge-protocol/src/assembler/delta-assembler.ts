@@ -132,6 +132,8 @@ interface ThreadAssemblyState {
   openItemsByKey: Map<string, OpenItemState>;
   commandSnapshotsByKey: Map<string, string>;
   bbItemIdByProviderItemId: Map<string, string>;
+  openKeyCountByProviderItemId: Map<string, number>;
+  inactiveProviderItemIds: Set<string>;
   providerItemIdByBbItemId: Map<string, string>;
   bbTurnIdByProviderTurnId: Map<string, string>;
   providerTurnIdByBbTurnId: Map<string, string>;
@@ -248,6 +250,7 @@ export function createDeltaAssembler(
       states.set(threadId, existing);
       return existing;
     }
+    pruneIdleStates();
     const created: ThreadAssemblyState = {
       threadId,
       currentTurnId: undefined,
@@ -256,6 +259,8 @@ export function createDeltaAssembler(
       openItemsByKey: new Map(),
       commandSnapshotsByKey: new Map(),
       bbItemIdByProviderItemId: new Map(),
+      openKeyCountByProviderItemId: new Map(),
+      inactiveProviderItemIds: new Set(),
       providerItemIdByBbItemId: new Map(),
       bbTurnIdByProviderTurnId: new Map(),
       providerTurnIdByBbTurnId: new Map(),
@@ -266,12 +271,11 @@ export function createDeltaAssembler(
       pendingTextTimer: undefined,
     };
     states.set(threadId, created);
-    pruneIdleStates();
     return created;
   }
 
   function pruneIdleStates(): void {
-    while (states.size > MAX_THREAD_STATES) {
+    while (states.size >= MAX_THREAD_STATES) {
       let removed = false;
       for (const [threadId, state] of states) {
         if (
@@ -299,8 +303,59 @@ export function createDeltaAssembler(
   ): void {
     state.bbItemIdByProviderItemId.set(providerItemId, bbItemId);
     state.providerItemIdByBbItemId.set(bbItemId, providerItemId);
-    trimOldestEntries(state.bbItemIdByProviderItemId, MAX_ID_MAP_ENTRIES);
-    trimOldestEntries(state.providerItemIdByBbItemId, MAX_ID_MAP_ENTRIES);
+    if (!state.openKeyCountByProviderItemId.has(providerItemId)) {
+      rememberInactiveItemId(state, providerItemId);
+    }
+  }
+
+  function rememberInactiveItemId(
+    state: ThreadAssemblyState,
+    providerItemId: string,
+  ): void {
+    const history = state.inactiveProviderItemIds;
+    history.add(providerItemId);
+    if (history.size > MAX_ID_MAP_ENTRIES) {
+      const oldest = history.values().next();
+      if (oldest.done) {
+        return;
+      }
+      history.delete(oldest.value);
+      const bbItemId = state.bbItemIdByProviderItemId.get(oldest.value);
+      state.bbItemIdByProviderItemId.delete(oldest.value);
+      if (bbItemId !== undefined) {
+        state.providerItemIdByBbItemId.delete(bbItemId);
+      }
+    }
+  }
+
+  function registerOpenItemId(
+    state: ThreadAssemblyState,
+    key: string,
+    providerItemId: string,
+    bbItemId: string,
+  ): void {
+    if (!state.openItemsByKey.has(key)) {
+      const counts = state.openKeyCountByProviderItemId;
+      counts.set(providerItemId, (counts.get(providerItemId) ?? 0) + 1);
+      state.inactiveProviderItemIds.delete(providerItemId);
+    }
+    registerItemId(state, providerItemId, bbItemId);
+  }
+
+  function forgetOpenItem(state: ThreadAssemblyState, key: string): void {
+    const providerItemId = state.openItemsByKey.get(key)?.key.providerItemId;
+    state.openItemsByKey.delete(key);
+    if (providerItemId === undefined) {
+      return;
+    }
+    const counts = state.openKeyCountByProviderItemId;
+    const count = counts.get(providerItemId) ?? 0;
+    if (count > 1) {
+      counts.set(providerItemId, count - 1);
+    } else {
+      counts.delete(providerItemId);
+      rememberInactiveItemId(state, providerItemId);
+    }
   }
 
   function resolveVouchedTurnId(
@@ -496,7 +551,7 @@ export function createDeltaAssembler(
     state.currentTurnId = undefined;
     for (const [key, open] of [...state.openItemsByKey]) {
       if (!open.threadAttached) {
-        state.openItemsByKey.delete(key);
+        forgetOpenItem(state, key);
       }
     }
     for (const [key, pending] of [...state.pendingProgressByKey]) {
@@ -586,6 +641,7 @@ export function createDeltaAssembler(
         ...(shape.outputFile === undefined
           ? {}
           : { outputFile: shape.outputFile }),
+        ...(shape.script === undefined ? {} : { script: shape.script }),
         ...(shape.stoppable === undefined
           ? {}
           : { stoppable: shape.stoppable }),
@@ -1194,7 +1250,7 @@ export function createDeltaAssembler(
         open.item.type === "agentMessage" &&
         open.key.parentRef === parentRef
       ) {
-        state.openItemsByKey.delete(keyStr);
+        forgetOpenItem(state, keyStr);
       }
     }
   }
@@ -1406,7 +1462,7 @@ export function createDeltaAssembler(
             ? state.bbItemIdByProviderItemId.get(delta.key.providerItemId)
             : undefined) ?? mintItemId(state, delta.key.providerItemId);
         if (delta.key.providerItemId !== undefined) {
-          registerItemId(state, delta.key.providerItemId, bbItemId);
+          registerOpenItemId(state, keyStr, delta.key.providerItemId, bbItemId);
         }
         const parentToolCallId = mapParentRef(state, delta.key.parentRef);
         const item = buildOpenedItem(
@@ -1510,7 +1566,7 @@ export function createDeltaAssembler(
           parentToolCallId ?? open?.item.parentToolCallId,
           presentation,
         );
-        state.openItemsByKey.delete(keyStr);
+        forgetOpenItem(state, keyStr);
         state.commandSnapshotsByKey.delete(keyStr);
         state.pendingProgressByKey.delete(keyStr);
         state.progressLastEmitByKey.delete(keyStr);
@@ -1552,13 +1608,25 @@ export function createDeltaAssembler(
       case "item.progress": {
         const keyStr = itemKeyString(delta.key);
         const open = state.openItemsByKey.get(keyStr);
+        const stableItemId =
+          delta.key.providerItemId !== undefined &&
+          options.stableItemId !== undefined
+            ? mintItemId(state, delta.key.providerItemId)
+            : undefined;
         const bbItemId =
           open?.bbItemId ??
           (delta.key.providerItemId !== undefined
             ? state.bbItemIdByProviderItemId.get(delta.key.providerItemId)
             : undefined) ??
+          stableItemId ??
           delta.key.providerItemId ??
           mintItemId();
+        if (
+          delta.key.providerItemId !== undefined &&
+          bbItemId === stableItemId
+        ) {
+          registerItemId(state, delta.key.providerItemId, bbItemId);
+        }
         const parentToolCallId = mapParentRef(state, delta.key.parentRef);
         let event: ThreadEvent;
         if (delta.snapshot?.type === "delegation") {
@@ -1659,7 +1727,12 @@ export function createDeltaAssembler(
         if (bbItemId === undefined) {
           bbItemId = mintItemId(state, delta.key.providerItemId);
           if (delta.key.providerItemId !== undefined) {
-            registerItemId(state, delta.key.providerItemId, bbItemId);
+            registerOpenItemId(
+              state,
+              keyStr,
+              delta.key.providerItemId,
+              bbItemId,
+            );
           }
           const shape: DeltaItemShape =
             delta.channel === "agentMessage"
@@ -1739,7 +1812,7 @@ export function createDeltaAssembler(
           return;
         }
         const open = state.openItemsByKey.get(keyStr);
-        state.openItemsByKey.delete(keyStr);
+        forgetOpenItem(state, keyStr);
         const accumulated =
           open === undefined
             ? undefined

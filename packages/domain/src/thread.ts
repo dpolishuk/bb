@@ -66,6 +66,8 @@ export const threadQueuedMessageSchema = z.object({
   originPluginId: z.string().nullable(),
   initiator: z.enum(["user", "agent", "system"]),
   senderThreadId: z.string().nullable(),
+  /** The person who wrote it. */
+  senderUserId: z.string().optional(),
   /**
    * The thread this row is waiting on. Redundant on the thread-scoped list
    * route that first served this DTO, and load-bearing everywhere else it is
@@ -73,7 +75,7 @@ export const threadQueuedMessageSchema = z.object({
    * both hand out rows with no surrounding thread to read it from.
    */
   threadId: z.string(),
-  content: z.array(promptInputSchema).min(1),
+  content: z.array(promptInputSchema),
   model: z.string().min(1),
   reasoningLevel: reasoningLevelSchema,
   permissionMode: permissionModeSchema,

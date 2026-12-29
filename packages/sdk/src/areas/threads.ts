@@ -40,6 +40,7 @@ import type {
   ThreadCountQuery,
   ThreadCountResponse,
   ThreadListResponse,
+  SidebarThreadPageResponse,
   ThreadMessageResponse,
   ThreadRunningResponse,
   ThreadOpenResponse,
@@ -113,6 +114,14 @@ function createIdempotencyKey(): string {
 
 export const DEFAULT_THREAD_WAIT_TIMEOUT_MS = 20 * 60 * 1000;
 const THREAD_WAIT_REQUEST_MS = 30_000;
+
+export interface SidebarThreadPageArgs {
+  cursor?: string;
+  limit?: number;
+  sectionId?: string;
+  unsectioned?: boolean;
+  signal?: AbortSignal;
+}
 
 export interface ThreadListArgs {
   archived?: boolean;
@@ -790,6 +799,7 @@ export interface ThreadSubagentsArea {
 }
 
 export interface ThreadsArea {
+  sidebarPage(args?: SidebarThreadPageArgs): Promise<SidebarThreadPageResponse>;
   archive(args: ThreadActionArgs): Promise<ThreadArchiveResult>;
   archiveAll(args: ThreadActionArgs): Promise<ThreadArchiveAllResult>;
   /** Experimental: see docs/api_to_audit.md. */
@@ -918,20 +928,21 @@ export interface ThreadsArea {
     args: ThreadResolveMentionsArgs,
   ): Promise<ThreadResolveMentionsResult>;
   /**
-   * Re-submit a failed turn. The retry is an ordinary dispatch attempt, so a
-   * `sendAt` in the future queues it on the clock and a `message.dispatch` hook
-   * can still hold it; the response says which of the two happened.
-   */
-  /**
-   * Ask the environment provider to restore the destroyed workspace of a
+   * Ask the environment provider to restore the destroyed environment of a
    * thread and attach it; the provider decides what restoring means, such as
    * checking the recorded branch out again. Sends fail until this runs. Starts
-   * no turn: the thread settles back to `idle` once the workspace is ready.
+   * no turn: the thread settles back to `idle` once the environment is ready.
    * Refused unless the thread's `canRestoreEnvironment` is true.
    */
   restoreEnvironment(
     args: ThreadActionArgs,
   ): Promise<ThreadRestoreEnvironmentResult>;
+  /**
+   * Re-submit a failed turn. The retry is an ordinary dispatch attempt, so a
+   * `sendAt` in the future queues it on the clock and a `message.dispatch` hook
+   * can still hold it; the response says which of the two happened. Refused
+   * unless the thread's `failedTurn` is set and its `retryQueued` is false.
+   */
   retry(args: ThreadRetryArgs): Promise<ThreadRetryResult>;
   search(args: ThreadSearchArgs): Promise<ThreadSearchResult>;
   send(args: ThreadSendArgs): Promise<ThreadSendResult>;
@@ -1845,6 +1856,25 @@ export function createThreadsArea(args: CreateSdkAreaArgs): ThreadsArea {
     queue,
     subagents,
     interactions,
+    async sidebarPage(input = {}) {
+      return transport.readJson(
+        transport.api.v1.threads["sidebar-page"].$get(
+          {
+            query: {
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+              ...(input.sectionId === undefined
+                ? {}
+                : { sectionId: input.sectionId }),
+              ...(input.unsectioned ? { unsectioned: "true" as const } : {}),
+              ...(input.limit === undefined
+                ? {}
+                : { limit: String(input.limit) }),
+            },
+          },
+          ...signalRequestArgs(input.signal),
+        ),
+      );
+    },
     async list(input) {
       return transport.readJson(
         transport.api.v1.threads.$get(

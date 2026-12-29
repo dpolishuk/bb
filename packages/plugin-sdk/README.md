@@ -1,5 +1,9 @@
 # @get-bb/plugin-sdk
 
+> Write plugins with this package; `bb plugin new` sets one up. The next API,
+> [`@get-bb/plugin`](https://github.com/get-bb/bb/tree/main/packages/plugin), is
+> a preview that still changes. Plugins on this package keep working.
+
 The typed facade BB plugin authors compile against. The root preserves the
 complete `BbPluginApi` and `BbSdk` contract; `./app` is the frontend runtime
 that `bb plugin build` replaces with BB's shared implementation.
@@ -39,7 +43,7 @@ adds `noopener noreferrer` unless `rel` explicitly contains `opener`, so a
 newly opened page cannot control BB by accident. The frontend harness records
 both forms in `navigateCalls` and accepts an `openUrl` behavior option.
 
-Use `experimental_FileLink` for an explicit live workspace, host, or
+Use `experimental_FileLink` for an explicit live folder, host, or
 thread-storage file. Ordinary activation opens the shared BB preview and its
 context menu exposes built-in/plugin viewers, preferred external opening, and
 copy actions. Valid targets expose an encoded, scheme-safe anchor href so
@@ -55,7 +59,7 @@ the current host accepted the intent. Pass `opener: "<id>"` to
 `experimental_useCanOpenFileExternally(target)` hook reports whether the
 external open can succeed now (false while loading) and re-renders the
 component when that changes; use it to disable an Open externally control.
-Targets never infer an ambient workspace.
+Targets never infer an ambient environment.
 The frontend harness records both methods and accepts `openFilePreview`,
 `openFileExternally`, and `canOpenFileExternally` behavior options.
 
@@ -236,8 +240,7 @@ The testing declarations reuse that public `@get-bb/plugin-sdk` root instead of
 embedding a second copy, and no declaration depends on unpublished `@bb/*`
 packages. Genuine npm types (`hono`, `better-sqlite3`, React, and Testing
 Library) remain peer imports. Zod is a runtime dependency of the SDK, so
-plugins only declare it when their own source imports it. Scaffolded plugins depend on this package —
-`bb plugin new` pins it exactly in `devDependencies` — and read the root/app
+plugins only declare it when their own source imports it. Installed plugins read the root/app
 declarations straight from `node_modules/@get-bb/plugin-sdk/bundled-types/`,
 the same files the testing subpaths reuse. Plugins scaffolded before that
 switch still vendor a copy of the root/app declarations in `types/` and map

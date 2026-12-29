@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveGrammarConstrainedSampling } from "@earendil-works/pi-ai/api/constrained-sampling";
-import type { ThreadDelta } from "@get-bb/plugin-sdk/provider-bridge";
+import type { ThreadDelta } from "@get-bb/plugin/provider-bridge";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPiBridge, reportProblem, type PiBridge } from "./bridge.js";
 import {
@@ -10,6 +10,7 @@ import {
   createScriptLedger,
   CUT_ADVICE,
   explainResult,
+  savedOutputAdvice,
   SCRIPT_DESCRIPTION_MAX_CHARS,
   SCRIPT_OUTPUT_TOKENS,
   SCRIPT_PRESENTER,
@@ -76,6 +77,7 @@ function startServer(directory: string, mode: CodeMode): Server {
       callTool: () => Promise.reject(new Error("not called here")),
       modelsChanged: () => {},
       readAttachment: () => Promise.reject(new Error("no attachments")),
+      writeAttachment: () => Promise.reject(new Error("no attachments")),
     },
     log,
     presenters: new Map([
@@ -609,6 +611,22 @@ describe("the rules of code mode", () => {
       ],
     };
     expect(explainResult(saved)).toBe(saved);
+    const kept = explainResult({
+      output: [
+        {
+          type: "text" as const,
+          text: cut(
+            "tail\n\n[Full output: o_42/output.txt (read with offset/limit)]",
+          ),
+        },
+      ],
+    });
+    expect(kept.output).toEqual([
+      {
+        type: "text",
+        text: cut(`tail\n\n${savedOutputAdvice("o_42")}`),
+      },
+    ]);
   });
 
   it("tells a script that failed on a name that is not defined that scripts start from nothing, and says nothing of it to a script that did not fail so", () => {

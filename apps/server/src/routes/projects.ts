@@ -1,3 +1,4 @@
+import type { PromptHistoryEntry } from "@bb/domain";
 import {
   operationComplete,
   operationInProgress,
@@ -14,6 +15,13 @@ import {
 } from "../services/machines/environment-storage.js";
 import { isMachineRequest } from "../request-access.js";
 import {
+  getCaller,
+  requireRole,
+  requireSourceRole,
+  viewDeps,
+} from "../services/access/access-check.js";
+import { runForCaller } from "../services/plugins/plugin-actor.js";
+import {
   countProjectSources,
   findOrCreateProjectByLocalPathSource,
   getPersonalProject,
@@ -25,6 +33,10 @@ import {
   getProjectSourceForProject,
   listProjectExecutionDefaultsByProjectIds,
   listPublicProjects,
+  listPinnedSidebarThreads,
+  getSidebarAttentionSummary,
+  listSidebarAttentionThreadIds,
+  type ThreadWithPendingInteractionState,
   listProjectSourceFolders,
   listProjectSourcesByProjectIds,
   listThreadSections,
@@ -44,6 +56,7 @@ import {
   type ProjectBranchesQuery,
   type ProjectListQuery,
   type ProjectResponse,
+  type SidebarBootstrapQuery,
   type ProjectWithThreadsResponse,
   type PublicApiSchema,
 } from "@bb/server-contract";
@@ -62,9 +75,12 @@ import {
   requireProject,
   requirePublicProject,
   requirePublicStandardProject,
+  requirePublicThread,
 } from "../services/lib/entity-lookup.js";
+import { resolveNewThreadExecution } from "../services/threads/project-execution-defaults.js";
 import { isWindowsHostPath, PROMPT_HISTORY_ENTRY_LIMIT } from "@bb/domain";
 import { toThreadListEntryResponses } from "../services/threads/thread-runtime-display.js";
+import { readSidebarThreadPage } from "../services/threads/sidebar-thread-page.js";
 import { callHostRetryableOnlineRpc } from "../services/hosts/online-rpc.js";
 import {
   cloneProjectSourceOnHost,
@@ -91,7 +107,6 @@ import {
   beginProjectDeletion,
   requestProjectDeletionAdvance,
 } from "../services/projects/project-deletion.js";
-import { listProjectPromptHistory } from "../services/prompt-history.js";
 import { parsePathKindInclusion } from "./path-list-inclusion.js";
 import {
   DEFAULT_PATH_LIST_EXCLUDE_NAMES,
@@ -237,13 +252,16 @@ function buildProjectsWithThreadsResponse(
 function buildProjectsWithThreadsResponseFromRows(
   deps: AppDeps,
   projectRows: ProjectResponseProjectFields[],
+  pageThreads?: ThreadWithPendingInteractionState[],
 ): ProjectWithThreadsResponse[] {
   const projects = buildProjectResponsesFromRows(deps, projectRows);
   const projectIds = projects.map((project) => project.id);
-  const threadRows = listThreadsWithPendingInteractionStateForProjects(
-    deps.db,
-    { archived: false, projectIds },
-  );
+  const threadRows =
+    pageThreads ??
+    listThreadsWithPendingInteractionStateForProjects(deps.db, {
+      archived: false,
+      projectIds,
+    });
   const threadResponses = toThreadListEntryResponses(deps, {
     threads: threadRows,
   });
@@ -271,7 +289,10 @@ function buildProjectsWithThreadsResponseFromRows(
   }));
 }
 
-function buildSidebarBootstrapResponse(deps: AppDeps) {
+function buildSidebarBootstrapResponse(
+  deps: AppDeps,
+  query: SidebarBootstrapQuery,
+) {
   const personalProject = getPersonalProject(deps.db);
   if (!personalProject) {
     throw new ApiError(
@@ -279,6 +300,39 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
       "internal_error",
       "Personal project is not initialized",
     );
+  }
+  const publicProjects = listPublicProjects(deps.db);
+  if (query.view === "compact") {
+    const { rows, nextCursor } = readSidebarThreadPage(deps, {
+      limit: query.limit,
+    });
+    const [personal, ...projects] = buildProjectsWithThreadsResponseFromRows(
+      deps,
+      [personalProject, ...publicProjects],
+      [...listPinnedSidebarThreads(deps.db), ...rows],
+    );
+    if (!personal) throw new Error("Personal project response was not built");
+    const attention =
+      query.attention === "ids"
+        ? listSidebarAttentionThreadIds(deps.db)
+        : undefined;
+    const summary =
+      attention === undefined ? getSidebarAttentionSummary(deps.db) : undefined;
+    return {
+      sections: listThreadSections(deps.db),
+      projects,
+      personalProject: personal,
+      page: {
+        nextCursor,
+        hasUnread:
+          attention === undefined
+            ? summary?.hasUnread === 1
+            : attention.unreadThreadIds.length > 0,
+        pendingCount:
+          attention?.pendingThreadIds.length ?? summary?.pendingCount ?? 0,
+        ...(attention === undefined ? {} : { attention }),
+      },
+    };
   }
   const personalProjectResponse = buildProjectsWithThreadsResponseFromRows(
     deps,
@@ -293,10 +347,7 @@ function buildSidebarBootstrapResponse(deps: AppDeps) {
   }
   return {
     sections: listThreadSections(deps.db),
-    projects: buildProjectsWithThreadsResponseFromRows(
-      deps,
-      listPublicProjects(deps.db),
-    ),
+    projects: buildProjectsWithThreadsResponseFromRows(deps, publicProjects),
     personalProject: personalProjectResponse,
   };
 }
@@ -434,19 +485,20 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     const options: ProjectListOptions = {
       includePersonal: query.includePersonal === "true",
     };
+    const view = viewDeps(context, deps);
     if (includes.has("threads")) {
-      return context.json(buildProjectsWithThreadsResponse(deps, options));
+      return context.json(buildProjectsWithThreadsResponse(view, options));
     }
     return context.json(
       buildProjectResponsesFromRows(
-        deps,
-        listDiscoverableProjects(deps, options),
+        view,
+        listDiscoverableProjects(view, options),
       ),
     );
   });
 
-  get(routes.sidebarBootstrap, (context) =>
-    context.json(buildSidebarBootstrapResponse(deps)),
+  get(routes.sidebarBootstrap, (context, query) =>
+    context.json(buildSidebarBootstrapResponse(viewDeps(context, deps), query)),
   );
 
   post(routes.create, async (context, payload) => {
@@ -485,7 +537,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.get, (context) =>
     context.json(
-      buildProjectResponsesFromRows(deps, [
+      buildProjectResponsesFromRows(viewDeps(context, deps), [
         requirePublicProject(deps.db, context.req.param("id")),
       ])[0],
     ),
@@ -497,7 +549,23 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     return context.json(getProjectExecutionDefaults(deps.db, { projectId }));
   });
 
-  get(routes.promptHistory, (context, query) => {
+  get(routes.newThreadExecution, async (context, query) => {
+    const projectId = context.req.param("id");
+    requirePublicProject(deps.db, projectId);
+    const { parentThreadId, ...rest } = query;
+    return context.json(
+      await resolveNewThreadExecution(deps, {
+        ...rest,
+        parentThread:
+          parentThreadId === undefined
+            ? null
+            : requirePublicThread(deps.db, parentThreadId),
+        projectId,
+      }),
+    );
+  });
+
+  get(routes.promptHistory, async (context, query) => {
     const projectId = context.req.param("id");
     requirePublicProject(deps.db, projectId);
     const limit = parseBoundedPositiveOptionalInteger({
@@ -508,10 +576,12 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     });
 
     return context.json(
-      listProjectPromptHistory(deps, {
-        projectId,
-        limit,
-      }),
+      await runForCaller(context, () =>
+        deps.promptHistory.use<PromptHistoryEntry[]>(
+          (history) => history.ofProject(projectId, { limit }),
+          () => [],
+        ),
+      ),
     );
   });
 
@@ -564,6 +634,10 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
   post(routes.createSource, async (context, payload) => {
     const projectId = context.req.param("id");
     const project = requirePublicStandardProject(deps.db, projectId);
+    requireSourceRole(deps.db, getCaller(context), {
+      projectId,
+      hostId: payload.hostId,
+    });
     requireNonDestroyedHostWithStatus(deps, payload.hostId);
     assertUsableHostId(deps, { hostId: payload.hostId });
     if (getProjectSourceByHost(deps.db, projectId, payload.hostId)) {
@@ -607,6 +681,9 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       projectId,
       sourceId: context.req.param("sourceId"),
     });
+    requireSourceRole(deps.db, getCaller(context), existing);
+    if (payload.isDefault)
+      requireRole(deps.db, getCaller(context), "admin", "project", projectId);
     if (existing.type === "local_path") {
       assertUsableHostId(deps, { hostId: existing.hostId });
       if (payload.path) {
@@ -658,10 +735,11 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     if (project.kind !== "standard") {
       throw new ApiError(404, "project_not_found", "Project not found");
     }
-    requireProjectSource(deps, {
+    const source = requireProjectSource(deps, {
       projectId,
       sourceId: context.req.param("sourceId"),
     });
+    requireSourceRole(deps.db, getCaller(context), source);
     const sourceCount = countProjectSources(deps.db, { projectId });
     if (sourceCount <= 1 && project.deletedAt === null) {
       throw new ApiError(
@@ -698,6 +776,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       projectId,
       sourceId: context.req.param("sourceId"),
     });
+    requireSourceRole(deps.db, getCaller(context), source);
     assertUsableHostId(deps, { hostId: source.hostId });
     assertPathMatchesHostPlatform(deps, {
       hostId: source.hostId,
@@ -716,6 +795,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       projectId,
       sourceId: context.req.param("sourceId"),
     });
+    requireSourceRole(deps.db, getCaller(context), source);
     assertUsableHostId(deps, { hostId: source.hostId });
     assertPathMatchesHostPlatform(deps, {
       hostId: source.hostId,
@@ -737,6 +817,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       projectId,
       sourceId: context.req.param("sourceId"),
     });
+    requireSourceRole(deps.db, getCaller(context), source);
     const deleted = deleteProjectSourceFolder(deps.db, deps.hub, {
       projectId,
       projectSourceId: source.id,
@@ -832,15 +913,16 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       environmentId: query.environmentId,
       hostId: query.hostId,
     });
-    const listProviderCommands = async () => {
-      if (!providerHasNativeRootSurface(registration)) {
-        return { commands: [] };
-      }
-      return listProviderNativeCommands(deps, {
-        registration,
-        hostId: workspace.hostId,
-        cwd: workspace.cwd,
-      });
+    if (
+      query.threadId !== undefined &&
+      requirePublicThread(deps.db, query.threadId).projectId !== projectId
+    ) {
+      throw new ApiError(404, "thread_not_found", "Thread not found");
+    }
+    const scope = {
+      hostId: workspace.hostId,
+      projectId,
+      threadId: query.threadId ?? null,
     };
     const readWorkspaceSkills = async (): Promise<
       Pick<WorkspaceAgentContext, "projectSkillSources" | "sharedSkills">
@@ -860,15 +942,23 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
             folderPaths: [],
           });
     const [result, liveCommands, workspaceSkills] = await Promise.all([
-      listProviderCommands(),
+      providerHasNativeRootSurface(registration)
+        ? listProviderNativeCommands(deps, {
+            registration,
+            scope,
+            cwd: workspace.cwd,
+          })
+        : { commands: [] },
       listProviderLiveCommands(deps, {
-        hostId: workspace.hostId,
         providerId: query.provider,
+        scope,
         cwd: workspace.cwd,
       }),
       readWorkspaceSkills(),
     ]);
     const skillCatalog = await resolveSkillCatalog(deps, {
+      projectId,
+      providerId: query.provider,
       projectSkillSources: workspaceSkills.projectSkillSources,
       sharedSkillSources: workspaceSkills.sharedSkills.runtimeSources,
     });

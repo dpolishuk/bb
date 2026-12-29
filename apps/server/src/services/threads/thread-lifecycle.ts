@@ -26,6 +26,7 @@ import {
   listThreadIdsWithLatestHostDaemonRestartInterruption,
   listThreadIdsWithOwedStopForHost,
   listThreadIdsWithTurnRequestsForHost,
+  listThreadIdsWithOverdueUnreadSteers,
   listTurnStartDeadlineCandidates,
   markThreadProvisioningStartupContextDispatched,
   markThreadStorageDeleted,
@@ -352,7 +353,12 @@ export function settleTurnSubmitCommandResult(
         startLiveHostCommand(deps, {
           command: {
             ...command,
-            target: { mode: "auto", expectedTurnId: null },
+            target: {
+              mode: "auto",
+              expectedTurnId: null,
+              interrupt:
+                command.target.mode === "start" || command.target.interrupt,
+            },
           },
           hostId: args.execution.hostId,
           timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
@@ -381,7 +387,9 @@ export function ensureThreadCanStartRequest(thread: Thread): void {
 
 export async function prepareReadyThreadTurnCommand(
   deps: LoggedWorkSessionDeps,
-  args: Omit<ThreadStartCommandArgs, "fork"> & { mayJoinRunningTurn: boolean },
+  args: Omit<ThreadStartCommandArgs, "fork"> & {
+    joinRunningTurn: { interrupt: boolean } | null;
+  },
 ): Promise<PreparedReadyThreadTurnCommand> {
   await ensureHostSessionReadyForWork(deps, {
     hostId: args.environment.hostId,
@@ -400,9 +408,14 @@ export async function prepareReadyThreadTurnCommand(
         : {}),
       permissionEscalation: args.permissionEscalation,
       providerThreadId,
-      target: args.mayJoinRunningTurn
-        ? { mode: "auto", expectedTurnId: null }
-        : { mode: "start" },
+      target:
+        args.joinRunningTurn === null
+          ? { mode: "start" }
+          : {
+              mode: "auto",
+              expectedTurnId: null,
+              interrupt: args.joinRunningTurn.interrupt,
+            },
       thread: args.thread,
     });
     return {
@@ -479,6 +492,7 @@ export function settleThreadStorageDeleteCommandResult(
     return emptyCommandResultSideEffects();
   }
   settleDanglingBackgroundTasksForStoppedThreadInTransaction(args.deps, {
+    keepScripts: false,
     threadId: args.command.threadId,
   });
   markThreadStorageDeleted(args.deps.db, {
@@ -760,6 +774,26 @@ export function turnStartDeadlineSweep(
   });
 }
 
+export const UNREAD_STEER_DEADLINE_MS = 60_000;
+
+export function unreadSteerSweep(
+  deps: CommandResultSideEffectsDeps,
+  now: number,
+): ItemSweep {
+  return defineItemSweep({
+    name: "unread-steer-return",
+    concurrency: 1,
+    list: () =>
+      listThreadIdsWithOverdueUnreadSteers(deps.db, {
+        before: now - UNREAD_STEER_DEADLINE_MS,
+      }),
+    key: (threadId) => threadId,
+    process: async (threadId) => {
+      await runThreadLifecycle(deps, threadId, { type: "steer-read.overdue" });
+    },
+  });
+}
+
 function buildProvisioningStoppedEntry(): ProvisioningTranscriptEntry {
   return {
     type: "step",
@@ -835,7 +869,11 @@ function requestThreadStopInTransaction(
       environmentId: environment.id,
       threadId: thread.id,
     });
-  if (discarded && environment.environmentProviderId !== null && selection !== null) {
+  if (
+    discarded &&
+    environment.environmentProviderId !== null &&
+    selection !== null
+  ) {
     updateThread(deps.db, deps.hub, thread.id, { environmentId: null });
     context.request.environmentIntent = {
       type: "provider",
@@ -1262,12 +1300,12 @@ export async function reconcileDaemonReportedThreads(
     hostId: args.hostId,
     statuses: ["active", "starting", "stopping", "idle", "error"],
   }).filter(
-      (thread) =>
-        running.has(thread.id) ||
-        thread.status === "active" ||
-        thread.status === "starting" ||
-        thread.status === "stopping",
-    );
+    (thread) =>
+      running.has(thread.id) ||
+      thread.status === "active" ||
+      thread.status === "starting" ||
+      thread.status === "stopping",
+  );
   const threadIds = new Set([
     ...candidates.map((thread) => thread.id),
     ...listThreadIdsWithTurnRequestsForHost(deps.db, { hostId: args.hostId }),

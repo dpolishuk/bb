@@ -125,6 +125,7 @@ export const timelineUserConversationRowSchema =
     role: z.literal("user"),
     initiator: threadTurnInitiatorSchema,
     senderThreadId: z.string().nullable(),
+    senderUserId: z.string().optional(),
     systemMessageKind: systemMessageKindSchema,
     systemMessageSubject: systemMessageSubjectSchema.nullable(),
     turnRequest: timelineConversationTurnRequestSchema,
@@ -211,6 +212,8 @@ export const timelineGenericOperationSystemRowSchema =
     systemKind: z.literal("operation"),
     operationKind: timelineGenericSystemOperationKindSchema,
     reasoningId: z.string().optional(),
+    /** Set on a message that people wrote to each other, not to the agent. */
+    senderUserId: z.string().optional(),
     completedAt: z.number().nullable(),
     ...timelineContentDeferredField,
   });
@@ -273,15 +276,25 @@ const timelineRowPresentationField = {
   presentation: timelineRowPresentationSchema.optional(),
 };
 
+const fullOutputAvailabilitySchema = z.enum([
+  "available",
+  "detail-limit",
+  "retention-expired",
+]);
 export const timelineOutputPreviewSchema = z.object({
-  experimental_fullOutputAvailability: z.enum([
-    "available",
-    "detail-limit",
-    "retention-expired",
-  ]),
+  fullOutputAvailability: fullOutputAvailabilitySchema.optional(),
+  experimental_fullOutputAvailability: fullOutputAvailabilitySchema,
   totalChars: z.number().int().nonnegative(),
 });
 export type TimelineOutputPreview = z.infer<typeof timelineOutputPreviewSchema>;
+export const timelineOutputPreview = (
+  availability: z.infer<typeof fullOutputAvailabilitySchema>,
+  totalChars: number,
+): TimelineOutputPreview => ({
+  fullOutputAvailability: availability,
+  experimental_fullOutputAvailability: availability,
+  totalChars,
+});
 
 export const timelineCommandWorkRowSchema = timelineWorkRowBaseSchema.extend({
   workKind: z.literal("command"),
@@ -520,10 +533,27 @@ export const timelineQuestionWorkRowSchema = timelineWorkRowBaseSchema.extend({
   lifecycle: z.enum(timelineQuestionLifecycleValues),
   questions: z.array(pendingInteractionUserQuestionQuestionSchema),
   answers: z.record(z.string(), pendingInteractionUserAnswerSchema).nullable(),
+  answeredByUserId: z.string().optional(),
   statusReason: z.string().nullable(),
 });
 export type TimelineQuestionWorkRow = z.infer<
   typeof timelineQuestionWorkRowSchema
+>;
+
+/**
+ * The background script a call went on as, once the call itself returned:
+ * the row then stands for the script, which may still be running.
+ */
+export const timelineCallBackgroundScriptSchema = z.object({
+  /** The script's background task, the item a stop is asked for. */
+  itemId: z.string(),
+  /** The id the agent knows the script by. */
+  jobId: z.string(),
+  status: timelineRowStatusSchema,
+  completedAt: z.number().nullable(),
+});
+export type TimelineCallBackgroundScript = z.infer<
+  typeof timelineCallBackgroundScriptSchema
 >;
 
 export interface TimelineDelegationWorkRow extends TimelineWorkRowBase {
@@ -537,6 +567,8 @@ export interface TimelineDelegationWorkRow extends TimelineWorkRowBase {
   toolArgs?: JsonObject;
   output: string;
   completedAt: number | null;
+  /** Null for a call that did not go on as a background script. */
+  backgroundScript: TimelineCallBackgroundScript | null;
   childRows: TimelineRow[] | null;
   presentation?: TimelineRowPresentation;
 }
@@ -553,10 +585,32 @@ export const timelineDelegationWorkRowSchema = timelineWorkRowBaseSchema.extend(
     toolArgs: z.record(z.string(), jsonValueSchema).optional(),
     output: z.string(),
     completedAt: z.number().nullable(),
+    backgroundScript: timelineCallBackgroundScriptSchema.nullable(),
     childRows: z.array(z.lazy(() => timelineRowSchema)).nullable(),
     ...timelineRowPresentationField,
   },
 ) satisfies z.ZodType<TimelineDelegationWorkRow>;
+
+/** A background script as its provider last reported it. */
+export const timelineBackgroundScriptSchema = z.object({
+  /** The id the agent knows the script by. */
+  jobId: z.string(),
+  /** When the script began, which is before it went to the background. */
+  startedAt: z.number().nullable(),
+  /** The tool call the script is waiting for, in a few words. */
+  currentCall: z.string().nullable(),
+  /** The last thing the script told its thread. */
+  lastNotice: z.string().nullable(),
+  /** The end of what the script printed. */
+  outputTail: z.string().nullable(),
+  /** How many bytes it printed in all. */
+  outputBytes: z.number().int().nonnegative(),
+  /** The script's result, once it has ended. */
+  result: z.string().nullable(),
+});
+export type TimelineBackgroundScript = z.infer<
+  typeof timelineBackgroundScriptSchema
+>;
 
 export const timelineWorkflowWorkRowSchema = timelineWorkRowBaseSchema.extend({
   workKind: z.literal("workflow"),
@@ -571,6 +625,8 @@ export const timelineWorkflowWorkRowSchema = timelineWorkRowBaseSchema.extend({
   usage: backgroundTaskUsageSchema.nullable(),
   summary: z.string().nullable(),
   error: z.string().nullable(),
+  /** What a background script is doing; null for every other task. */
+  script: timelineBackgroundScriptSchema.nullable(),
   completedAt: z.number().nullable(),
   ...timelineRowPresentationField,
 });

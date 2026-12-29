@@ -1,14 +1,16 @@
 import {
+  insertPromptHistoryEntry,
+  rememberedSequences,
+} from "../helpers/prompt-history.js";
+import { listenToThreadWrites } from "../../src/services/plugins/plugin-thread-writes.js";
+import {
   claimQueuedThreadMessageGroup,
   createQueuedThreadMessage,
   createPendingInteraction,
-  createPromptHistoryEntry,
   getThread,
   listActiveBackgroundTaskCountsByThreadIds,
   listOpenBackgroundTaskItemRowsForThread,
   listQueuedThreadMessages,
-  listStoredProjectPromptHistoryRows,
-  listStoredThreadPromptHistoryRows,
 } from "@bb/db";
 import {
   encodeClientTurnRequestIdNumber,
@@ -264,7 +266,7 @@ function seedEditableThread(
         }
       : {}),
   });
-  createPromptHistoryEntry(harness.db, {
+  insertPromptHistoryEntry(harness.db, {
     input: [{ type: "text", text: "First message", mentions: [] }],
     projectId: project.id,
     requestSequence: 2,
@@ -281,7 +283,7 @@ function seedEditableThread(
       turnId: "turn-last",
       providerCheckpointId: "checkpoint-last",
     });
-    createPromptHistoryEntry(harness.db, {
+    insertPromptHistoryEntry(harness.db, {
       input: [{ type: "text", text: "Original last message", mentions: [] }],
       projectId: project.id,
       requestSequence: 7,
@@ -311,6 +313,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -361,6 +364,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -390,6 +394,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -427,6 +432,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -523,6 +529,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -588,9 +595,17 @@ describe("editThreadMessage", () => {
           providerId,
         });
         const operationId = `edit-op-first-turn-${providerId}`;
+        const writes: unknown[] = [];
+        for (const event of ["messageSent", "rewound"])
+          listenToThreadWrites(harness.db, {
+            event,
+            listener: (payload) => void writes.push([event, payload]),
+            onError: (error) => writes.push(error),
+          });
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -631,18 +646,28 @@ describe("editThreadMessage", () => {
             (event) => event.sequence,
           ),
         ).toEqual([7, 8]);
-        expect(
-          listStoredProjectPromptHistoryRows(harness.db, {
-            projectId: thread.projectId,
-            limit: 10,
-          }).map((entry) => entry.requestSequence),
-        ).toEqual([8]);
-        expect(
-          listStoredThreadPromptHistoryRows(harness.db, {
-            threadId: thread.id,
-            limit: 10,
-          }),
-        ).toEqual([]);
+        expect(writes).toEqual([
+          ["rewound", { threadId: thread.id, from: 2, to: 6 }],
+          [
+            "messageSent",
+            {
+              threadId: thread.id,
+              projectId: thread.projectId,
+              parentThreadId: null,
+              sequence: 8,
+              opening: true,
+              initiator: "user",
+              input: [
+                anchor,
+                expect.objectContaining({ text: "Replacement first message" }),
+              ],
+              hostId: environment.hostId,
+              userId: null,
+            },
+          ],
+        ]);
+        expect(rememberedSequences(harness.db, "project")).toEqual([8]);
+        expect(rememberedSequences(harness.db, "thread")).toEqual([]);
       });
     },
   );
@@ -662,6 +687,7 @@ describe("editThreadMessage", () => {
         permissionMode: "full" as const,
       };
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
@@ -732,6 +758,7 @@ describe("editThreadMessage", () => {
       await reportQueuedCommandSuccess(harness, discard, {});
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload,
@@ -744,18 +771,8 @@ describe("editThreadMessage", () => {
       expect(
         listQueuedThreadCommands(harness, "thread.start", thread.id),
       ).toHaveLength(0);
-      expect(
-        listStoredProjectPromptHistoryRows(harness.db, {
-          projectId: thread.projectId,
-          limit: 10,
-        }).map((entry) => entry.requestSequence),
-      ).toEqual([2]);
-      expect(
-        listStoredThreadPromptHistoryRows(harness.db, {
-          threadId: thread.id,
-          limit: 10,
-        }).map((entry) => entry.requestSequence),
-      ).toEqual([13]);
+      expect(rememberedSequences(harness.db, "project")).toEqual([2]);
+      expect(rememberedSequences(harness.db, "thread")).toEqual([13]);
     });
   });
 
@@ -763,6 +780,7 @@ describe("editThreadMessage", () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -812,11 +830,13 @@ describe("editThreadMessage", () => {
       };
 
       const firstEdit = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
       });
       const secondEdit = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
@@ -888,6 +908,7 @@ describe("editThreadMessage", () => {
         });
         const operationId = `edit-op-${providerId}-${name.replaceAll(" ", "-")}`;
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -949,7 +970,7 @@ describe("editThreadMessage", () => {
         threadId: thread.id,
         turnId: "turn-last",
       });
-      createPromptHistoryEntry(harness.db, {
+      insertPromptHistoryEntry(harness.db, {
         input: [{ type: "text", text: "Original last message", mentions: [] }],
         projectId: thread.projectId,
         requestSequence: 8,
@@ -962,6 +983,7 @@ describe("editThreadMessage", () => {
         throw new Error("Expected stopped Pi thread");
       }
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread: stoppedThread,
         payload: {
@@ -1012,6 +1034,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1041,6 +1064,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1078,6 +1102,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1213,6 +1238,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1317,6 +1343,7 @@ describe("editThreadMessage", () => {
           },
         });
         const editing = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1404,6 +1431,7 @@ describe("editThreadMessage", () => {
       });
       const before = listEvents(harness.db, { threadId: thread.id });
       const editing = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1444,6 +1472,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1492,6 +1521,7 @@ describe("editThreadMessage", () => {
         threadId: thread.id,
       });
       const retry = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+        senderUserId: null,
         threadId: thread.id,
         content: [{ type: "text", text: "Original message", mentions: [] }],
         model: "gpt-5",
@@ -1510,6 +1540,7 @@ describe("editThreadMessage", () => {
       });
       const events = recordQueuedMessageEvents();
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1540,6 +1571,7 @@ describe("editThreadMessage", () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1618,6 +1650,7 @@ describe("editThreadMessage", () => {
         });
       try {
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1655,6 +1688,7 @@ describe("editThreadMessage", () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1721,6 +1755,7 @@ describe("editThreadMessage", () => {
         const before = listEvents(harness.db, { threadId: thread.id });
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1760,6 +1795,7 @@ describe("editThreadMessage", () => {
       });
       const before = listEvents(harness.db, { threadId: thread.id });
       const editing = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1824,6 +1860,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1871,6 +1908,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1902,6 +1940,7 @@ describe("editThreadMessage", () => {
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1926,6 +1965,7 @@ describe("editThreadMessage", () => {
         firstTurnId: legacyCodexTurnId,
       });
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1964,6 +2004,7 @@ describe("editThreadMessage", () => {
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1989,6 +2030,7 @@ describe("editThreadMessage", () => {
         });
         const originalEvents = listEvents(harness.db, { threadId: thread.id });
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -2060,6 +2102,7 @@ describe("editThreadMessage", () => {
         expect(await canEditMessages()).toBe(false);
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {

@@ -35,13 +35,58 @@ CLI the same flags as for any agent say it (`bb thread spawn --machine`,
 `--environment`, `--new-environment`, `--environment-provider`); from the
 SDK, `environment` on `threads.spawn`.
 
+## Remote chat models
+
+The server uses bundled Pi providers immediately, restores the last validated
+catalog from `model-catalog-v1.json` in plugin storage and checks
+`https://getbb.app/models/v1/catalog.json` at startup and every 27–33 minutes.
+Only the catalog ETag is sent for revalidation, not accounts or selected models.
+A successful refresh updates the picker without restarting threads. Set
+`BB_HARNESS_REMOTE_MODELS=0` on the server to use only bundled providers.
+
+The web Worker checks the latest npm release of `@earendil-works/pi-ai` on
+demand, at most once every 15 minutes after success. It verifies the archive
+against npm's SHA-512 integrity value and reads only JSON, never package code.
+The first request populates R2. Later requests serve the previous snapshot
+while one conditional R2 writer refreshes it. A failed check leaves that
+snapshot in place and another request can retry after a minute.
+
+To ship an early model, edit `apps/web/src/server/models/extra-models.ts` on
+main. Example entry for `extraModels` (illustrative ID):
+
+```ts
+{
+  provider: "anthropic",
+  extends: "claude-sonnet-5-6",
+  id: "claude-sonnet-example",
+  name: "Claude Sonnet Example",
+}
+```
+
+The next web deploy and refresh pick up the edit even if Pi hasn't changed.
+Native entries win over extras. Use `overrides` for explicit metadata changes
+and `disabledModels` to withdraw a model. Omission alone doesn't delete a
+bundled model. To roll back an edit, revert it and redeploy the web Worker.
+
+Only chat metadata is accepted. New IDs need a bundled sibling with the same
+provider and API in the upstream compatibility group. Credentials, URLs,
+headers and streaming implementations stay local, including for pooled
+accounts. Providers with their own dynamic refresh stay under Pi's control.
+New protocols and auth flows still require a runtime release.
+
+Before the first Worker deploy, provision the private `MODEL_CATALOG` buckets
+`bb-models-staging` and `bb-models` in the respective Cloudflare environments.
+Check the endpoint for a 200, then repeat with its ETag in `If-None-Match`
+for a 304. No scheduled workflow is needed.
+
 ## Web search
 
 `web_search({ query })` runs in the server and needs no machine. It tries, in
 order, and uses the first that answers (each within 60 seconds): a ChatGPT
-subscription sign-in (the Codex endpoint's own search, with `gpt-6-luna`), a
-Claude subscription sign-in (Anthropic's search tool, with `claude-haiku-5-5`),
-an OpenRouter sign-in (OpenRouter's `web` plugin, with
+subscription sign-in (the Codex endpoint's own search, with `gpt-6-luna`), the
+Account Pooler's ChatGPT accounts, a Claude subscription sign-in (Anthropic's
+search tool, with `claude-haiku-5-5`), the Account Pooler's Claude accounts, an
+OpenRouter sign-in (OpenRouter's `web` plugin, with
 `anthropic/claude-haiku-5.5`), then Exa's free search, which needs no account
 and sends the query to Exa. When all fail it says what each said. A
 subscription's token is renewed first if it has run out, the way a model
@@ -54,6 +99,61 @@ Settings → Plugins → bb harness → Model sign-ins. Sign in to a model provi
 with a subscription or an API key. There is one set of sign-ins for the whole
 server, sealed in the plugin's data directory; every bb harness thread uses
 them. The models you are signed in to are the ones the model picker offers.
+
+### Google AI Ultra usage
+
+A signed-in Google AI Ultra plan shows in the Provider usage plugin, under
+"bb harness", with how much of the month's quota is used and when it resets
+(`src/google-usage.ts`). Each signed-in account is listed on its own.
+
+### More than one account
+
+A provider can be signed in to with several accounts, say a work and a
+personal Claude subscription, or a subscription and an API key. "Add another
+account" at the end of the signed-in list asks which provider and signs in to
+another of its accounts. A provider with one account keeps its single row; with
+more, each account has a row of its own ("Work · Anthropic · Default") and a
+menu to make it the default (the account new threads use), rename it, sign in
+to it again, or sign out of it. An account whose sign-in ran out and could not
+be renewed says so, with "Sign in again" on its row, until it is signed in to
+again. An account is named after the email address its sign-in carries
+(ChatGPT's does), else "Account 2", "Account 3", ….
+
+A thread picks its account in the model picker: a provider with more than one
+account adds an "<provider> account" choice there, for the new-thread picker
+on each of the provider's models (`sessionOptions` of the server bridge's
+model list) and for a running thread as its `bb/session-options` state. A
+thread keeps the account it started on (the default at the time) until it is
+switched, also when the default changes later; it moves to the default when
+its account is signed out of. The first account's credential is kept under
+the provider's id, as before there could be several, and every other one under
+`<provider>#<suffix>`, which to pi is a provider of its own
+(`src/sign-ins/accounts.ts`): the thread's model names the account, so a
+restart keeps it. The Account Pooler's rows take one account, since the pool
+picks among its own. From the CLI: `signIns.start` and `signIns.setKey` sign in
+to the default account again, add one with `add: true`, or sign in to another
+again with `account`; `signIns.signOut` with `account` signs out of one, and `signIns.rename` and
+`signIns.setDefault` take `{ provider, account }`. A thread's account is
+`bb thread options <thread> --set account:<provider>=<account id>`.
+
+### Through the Account Pooler
+
+While the Account Pooler plugin is on, the first rows are "Claude through
+Account Pooler" and "ChatGPT through Account Pooler" (a row already signed in
+stays listed when the pool is turned off). Signing in to one asks the pool
+for a route of this plugin's own (the discoverable `account-pool.v1.route` RPC)
+and keeps no Claude or ChatGPT login here: the pool's hub picks the account for
+each request, fails over and renews logins, as it does for Claude Code and
+Codex threads. The models are Claude's and ChatGPT's, sent in the request shape
+a subscription takes (`pooledSubscription` in the pi-ai patch), without a
+ChatGPT account id, which the hub adds for the account it picks. Each request
+carries the thread's session (`metadata.user_id` for Claude, the `session-id`
+header for ChatGPT), so the pool keeps a thread on one account and its prompt
+cache. ChatGPT requests use SSE, since the hub takes no WebSocket. The route is
+asked for again every ten minutes. From the CLI:
+`bb plugin rpc call bb--harness signIns.start --input-file <file>` with
+`{"provider":"account-pool-claude","kind":"subscription"}` or
+`{"provider":"account-pool-codex","kind":"subscription"}`.
 
 ## Tool modes
 
@@ -70,9 +170,8 @@ mode, as the plugins' `bb.agents.configure` selects them.
 
 While a turn runs, the timeline shows its work as one line that names what the
 agent is doing now (the provider declares `experimental_activeTurnDisplay:
-"rollup"`); opening the line shows every row. Between calls the line reads
-"Thinking…" or "Working...", and the timeline shows no second working line
-under it. A message sent while the turn runs waits below the line until the
+"rollup"`); opening the line shows every row. Between calls the line shows the current thinking heading (or "Thinking…" /
+"Working..."), and the timeline shows no second working line under it. A message sent while the turn runs waits below the line until the
 agent takes it, without opening the line into its rows.
 
 A script's row is titled with the `description` the model gives the
@@ -83,7 +182,10 @@ comment, else "Running script".
 What a script prints is kept up to 16,000 tokens (pi-durable's own default is
 10,000) unless its first line asks for another limit:
 `// @options: {"max_output_tokens": 30000}`. Past the limit the result keeps
-the start and the end and says the rest is not kept; nothing saves it.
+the start and the end, saves the full text under the plugin's storage (up to
+16 MiB per output, keeping the 20 most recent per thread), and names its id
+(`o_42`) so `script_output` can read it by byte offset or search it with
+`grep` without running the script again (`src/script-outputs.ts`).
 pi-durable has no setting for its default, so the plugin writes the limit into
 the script's options line before pi-durable reads it, and when it had to add
 that line it leaves it out again in the sandbox, so the line numbers of an
@@ -97,6 +199,59 @@ thread nearly always means: `threads.spawn` takes this thread's project and,
 for a thread of bb harness, `environment: { type: "project-default" }`;
 `threads.send` takes `mode: "auto"`, and a `prompt` in place of `input`;
 `threads.list` and `environments.list` take `limit: 100` (`src/bb-tool.ts`).
+
+## Background scripts
+
+A script that has not finished after 30 seconds goes on in the background.
+The `codemode` call returns what the script printed so far and a job id
+(`j_12`), the turn goes on or ends, and the script keeps running as a job of
+its thread. `yield_after_ms` sets another time: `0` for at once, `null` to
+wait for the result however long it takes. In a script, `await yieldControl()`
+does it now, and `notify(value)` tells the thread something while the script
+runs: into the turn that is running, or by waking an idle thread, at most once
+a minute.
+
+- **The end.** When a background script ends by itself the thread is told
+  once, in a message that begins `[bb background script j_12]`: it joins the
+  running turn or opens one. What the script printed before it went to the
+  background was in the reply of its call and is not repeated; a long rest
+  keeps its start and, mostly, its end. Nothing is sent when the agent already
+  read the result, or when the script was stopped. An archived thread is told
+  nothing, so no turn opens in it: what its scripts have to say waits until
+  the thread is unarchived.
+- **Tools.** `jobs_list` lists the thread's background scripts,
+  `jobs_output` reads what one printed by `offset` and `max_bytes` (with an
+  optional short `wait_ms`), and `jobs_stop` stops one. The output is kept
+  per job in a file under the plugin's storage, up to 1 MiB; the last 20 ended
+  jobs of a thread stay readable.
+- **Limits.** A script that may go to the background is stopped after 1 hour,
+  4 hours at most (`// @options: {"timeout_ms": ...}`); a call that waits
+  keeps 15 and 60 minutes. Inside such a script `bash` may ask for more than
+  600 seconds, up to what the script has left. At most 64 scripts run at once
+  on a server (the setting "Scripts running at once", about 14 MB each);
+  past it a script is refused, not queued. `store` and `load` keep both
+  sides' writes, and a script whose key something else also changed says so
+  in its result. What a script stores is there for others once it has ended:
+  until then `load` of a key that is missing, and that a running script of the
+  thread names in a `store("key", ...)`, throws and names that script instead
+  of returning `undefined`.
+- **Restarts.** A script is a pi-durable task of its conversation
+  (`src/script-jobs.ts`) that owns the journaled run, so it outlives the turn
+  that started it. After a restart of the server it is run again from its
+  start with the results it already had: finished calls are not made again, a
+  command still running on a machine is collected, and the thread is told
+  once. A stop that comes before the script runs again also stops that
+  command.
+- **What the person sees.** A background script is a background task of its
+  thread (`local_script`, `src/job-view.ts`): it is listed above the
+  composer with its description, how long it has run and Stop, and by
+  `bb thread background-tasks`. Stopping the thread's turn does not stop it;
+  deleting the thread does.
+
+pi-codemode is patched for this (`patches/@earendil-works__pi-codemode@1.12.0.patch`):
+a run reports its output as it is produced, and `notify` and `yieldControl`
+reach the host, and `load` of a key the host says is still to be stored
+throws.
 
 ## Compaction
 
@@ -234,11 +389,22 @@ either.
   `BB_PROJECT_ID` are set to the calling thread and its project, so the `bb`
   command line knows them. The command is over when its shell exits: a
   process left in the background keeps running, but nothing reads what it
-  still writes to the command's own output. A `read` of a picture (PNG,
+  still writes to the command's own output. Changes to one file are made one
+  after another (`src/file-queue.ts`), so edits a script makes together all
+  land. A `read` of a text file over 200,000 characters is refused unless it
+  asks for a part with `offset`, so a script cannot take a part for the whole
+  and write it back. A `read` of a picture (PNG,
   JPEG, GIF or WebP, told by its bytes) is made smaller there to what the
   thread's model takes (`src/pictures.ts`) and shown to the model as an image;
   in a script the picture follows the script's output and the script gets a
-  description of it (`src/read-pictures.ts`).
+  description of it (`src/read-pictures.ts`). The person sees what the model
+  sees: each picture a call the model made shows it (a `read`, or a script's
+  reads and `image()`), at most 8 a call, is kept with the thread among its
+  project's attachments (`agent/<digest>/<name>`, through the server bridge's
+  `writeAttachment`) and shown in the timeline as an image row after the
+  call's (`src/shown-pictures.ts`); `bb project attachment download
+  <project> <path> --client-file <file>` fetches one by the path its row
+  names.
 - `app.tsx`, `settings-section.tsx`: the Model sign-ins section of the
   plugin's settings page.
 - `src/system-prompt.ts`: what the agent is told, one text per tool mode.
@@ -250,5 +416,13 @@ either.
 - `src/plugin-tools.ts`, `src/attachments.ts`, `src/code-mode.ts`,
   `src/bb-tool.ts`, `src/skill-tool.ts`: other plugins' tools, pictures and
   files, scripts, the bb SDK tool and skills.
+- `src/picture-shrinker.ts`, `src/picture-worker.ts`: a PNG or JPEG a person
+  attaches that is over what the thread's model takes (3.5 MB at most) is made
+  smaller to the limits of a `read`, in a worker thread so that the server
+  keeps answering (`dist/picture-worker.js`, built by
+  `scripts/stage-assets.mjs`). The smaller copy is kept among the project's
+  attachments as `<name>-smaller.jpg` (`.png` when it keeps transparency)
+  and given to the model, which is told
+  the size it was made; the attached file itself is unchanged.
 
 What is not built yet is listed in [GAPS.md](./GAPS.md).

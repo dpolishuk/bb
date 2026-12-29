@@ -30,10 +30,8 @@ import {
   markProjectDeleted,
 } from "../../src/data/projects.js";
 import { closeSession, openSession } from "../../src/data/sessions.js";
-import {
-  createTerminalSession,
-  updateTerminalSession,
-} from "../../src/data/terminal-sessions.js";
+import { createTerminalSessionId } from "../../src/ids.js";
+import { terminalSessions } from "../../src/schema.js";
 import {
   archiveThread,
   createThread,
@@ -44,6 +42,7 @@ import { noopNotifier } from "../../src/notifier.js";
 import type { HistoryFixture } from "../../src/history-fixture.js";
 import { scaled } from "./case.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 const DAY_MS = 24 * 60 * 60_000;
 const PROVIDER_ID = "provider-a";
 const WORKTREE_PROVIDER = "git-worktree";
@@ -82,8 +81,6 @@ export interface HostsEnvironmentsSeed {
   loadedEnvironmentIds: string[];
   fixtureAttachmentPaths: string[];
   unownedAttachmentPaths: string[];
-  exitedTerminalId: string;
-  hostPathCwd: string;
 }
 
 interface SeedHost {
@@ -495,6 +492,7 @@ function insertEnvironment(
   };
   if (plan.owned) {
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: plan.projectId,
       providerId: PROVIDER_ID,
       status: "idle",
@@ -528,6 +526,7 @@ function insertEnvironment(
   updatePreparingEnvironment(db, environment);
   if (plan.thread === "none") return { environment, threadId: null };
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: plan.projectId,
     environmentId: environment.id,
     providerId: PROVIDER_ID,
@@ -651,6 +650,7 @@ function seedEnvironments(
   });
   for (let index = 0; index < scaled(200, scale); index += 1) {
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: fixture.projectId,
       environmentId: shared.id,
       providerId: PROVIDER_ID,
@@ -663,6 +663,7 @@ function seedEnvironments(
   }
   for (let index = 0; index < 5; index += 1) {
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: fixture.projectId,
       providerId: PROVIDER_ID,
       status: "starting",
@@ -784,7 +785,6 @@ function seedTerminals(
     (_, index) => `/Users/dev/code/dir-${index}`,
   );
   const otherHosts = [...hosts.manualHostIds, ...hosts.remoteHostIds];
-  let exitedTerminalId = "";
   for (let index = 0; index < total; index += 1) {
     const scopeBucket = index % 100;
     const hostBucket = (index * 7) % 10;
@@ -805,38 +805,36 @@ function seedTerminals(
           : "disconnected"
         : "exited";
     const createdAt = now - Math.floor(((total - index) / total) * 30 * DAY_MS);
-    const session = createTerminalSession(db, {
-      cols: 120,
-      rows: 40,
-      daemonSessionId:
-        status === "running"
-          ? sessions.machineActiveSessionId
-          : status === "disconnected"
-            ? sessions.busyLatestSessionId
+    const id = createTerminalSessionId();
+    db.insert(terminalSessions)
+      .values({
+        id,
+        cols: 120,
+        rows: 40,
+        daemonSessionId:
+          status === "running"
+            ? sessions.machineActiveSessionId
+            : status === "disconnected"
+              ? sessions.busyLatestSessionId
+              : null,
+        environmentId:
+          threadId === null &&
+          environmentId !== null &&
+          hostId === hosts.busyHostId
+            ? environmentId
             : null,
-      environmentId:
-        threadId === null &&
-        environmentId !== null &&
-        hostId === hosts.busyHostId
-          ? environmentId
-          : null,
-      hostId,
-      initialCwd: pick(cwds, index),
-      now: createdAt,
-      status: status === "exited" ? "running" : status,
-      threadId,
-      title: `zsh ${index}`,
-    });
-    if (status === "exited") {
-      updateTerminalSession(db, {
-        now: createdAt + 60_000,
-        scope: { kind: "terminal", terminalId: session.id },
-        update: { kind: "exit", closeReason: "user", exitCode: 0 },
-      });
-      exitedTerminalId = session.id;
-    }
+        hostId,
+        initialCwd: pick(cwds, index),
+        createdAt,
+        updatedAt: status === "exited" ? createdAt + 60_000 : createdAt,
+        closeReason: status === "exited" ? "user" : null,
+        exitCode: status === "exited" ? 0 : null,
+        status,
+        threadId,
+        title: `zsh ${index}`,
+      })
+      .run();
   }
-  return { exitedTerminalId, hostPathCwd: pick(cwds, 0) };
 }
 
 export function seedHostsEnvironments(
@@ -864,14 +862,7 @@ export function seedHostsEnvironments(
         environments.threadIdsByProject,
         scale,
       );
-      const terminals = seedTerminals(
-        db,
-        fixture,
-        hosts,
-        sessions,
-        environments,
-        scale,
-      );
+      seedTerminals(db, fixture, hosts, sessions, environments, scale);
       for (const projectId of [
         ...projects.projectIds,
         projects.deletingProjectId,
@@ -945,8 +936,6 @@ export function seedHostsEnvironments(
         loadedEnvironmentIds: environments.loadedEnvironmentIds,
         fixtureAttachmentPaths: attachments.fixtureAttachmentPaths,
         unownedAttachmentPaths: attachments.unownedAttachmentPaths,
-        exitedTerminalId: terminals.exitedTerminalId,
-        hostPathCwd: terminals.hostPathCwd,
       };
     },
     { behavior: "immediate" },

@@ -8,7 +8,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import type { PluginKvStorage } from "@get-bb/plugin-sdk";
+import type { StorageApi } from "@get-bb/plugin";
 import {
   accountSchema,
   accountSecretSchema,
@@ -22,6 +22,7 @@ import {
   type HubTokenSummary,
   type PoolProvider,
 } from "./contracts.js";
+import { isPluginPrincipal, pluginIdOf } from "./plugin-principal.js";
 
 const ACCOUNTS_KEY = "accounts:v1";
 const ACCOUNT_LAST_USED_PERSIST_MS = 60 * 1_000;
@@ -99,7 +100,7 @@ export class AccountStore {
   private mutationLock: Promise<void> | null = null;
 
   constructor(
-    private readonly kv: PluginKvStorage,
+    private readonly kv: StorageApi["kv"],
     private readonly secretsDir: string,
   ) {}
 
@@ -442,13 +443,27 @@ export class HubTokenStore {
   }
 
   async prune(hostIds: readonly string[]): Promise<void> {
-    await this.initialize();
     const enrolled = new Set(hostIds);
-    const stale = [...this.tokens.keys()].filter(
-      (hostId) => !enrolled.has(hostId),
+    await this.pruneWhere(
+      (principal) => !isPluginPrincipal(principal) && !enrolled.has(principal),
     );
+  }
+
+  async prunePlugins(pluginIds: readonly string[]): Promise<void> {
+    const installed = new Set(pluginIds);
+    await this.pruneWhere((principal) => {
+      const pluginId = pluginIdOf(principal);
+      return pluginId !== null && !installed.has(pluginId);
+    });
+  }
+
+  private async pruneWhere(
+    stale: (principal: string) => boolean,
+  ): Promise<void> {
+    await this.initialize();
+    const pruned = [...this.tokens.keys()].filter(stale);
     await Promise.all(
-      stale.map((hostId) =>
+      pruned.map((hostId) =>
         this.serialized(hostId, async () => {
           await fs.rm(this.tokenPath(hostId), { force: true });
           this.tokens.delete(hostId);
@@ -563,7 +578,7 @@ function matchesStoredToken(
 
 export class RoutingStore {
   constructor(
-    private readonly kv: PluginKvStorage,
+    private readonly kv: StorageApi["kv"],
     private readonly now: () => number = Date.now,
   ) {}
 

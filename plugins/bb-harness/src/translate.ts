@@ -1,8 +1,9 @@
 import {
-  experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
+  COMPACTION_PRESENTATION,
   type ThreadDelta,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import type { NestedCallsOfConversation } from "./nested-calls.js";
+import { shownPicturesOf } from "./shown-pictures.js";
 
 type DeltaOf<Kind extends ThreadDelta["kind"]> = Extract<
   ThreadDelta,
@@ -118,6 +119,8 @@ export function withoutHarnessBlock(
 }
 
 export const STEER_ENTRY_KIND = "bb.steer";
+export const NOTICE_ENTRY_KIND = "bb.notice";
+export const NOTICE_REQUEST_PREFIX = "bb-notice:";
 export const COMPACTION_ENTRY_KIND = "pi.compaction";
 
 export function compactionOpened(): ThreadDelta {
@@ -141,6 +144,7 @@ export function compactionClosed(status: ItemStatus): ThreadDelta {
 
 export interface SteerEntryData {
   requestId?: string;
+  text?: string;
 }
 
 export interface TranscriptEntry {
@@ -165,6 +169,16 @@ export function steerRequestIdOf(
     : undefined;
 }
 
+export function joinedRequestIdOf(
+  entry: { kind: string; data?: SteerEntryData } | undefined,
+): string | undefined {
+  return (entry?.kind === STEER_ENTRY_KIND ||
+    entry?.kind === NOTICE_ENTRY_KIND) &&
+    typeof entry.data?.requestId === "string"
+    ? entry.data.requestId
+    : undefined;
+}
+
 export interface LiveToolSlot {
   callId: string;
   name: string;
@@ -177,6 +191,10 @@ export interface LiveNestedSlot extends LiveToolSlot {
   arguments?: Record<string, unknown>;
   summary?: { isError: boolean; durationMs?: number; error?: string };
 }
+
+export const BACKGROUND_CALL_STATUS = "background";
+export const BACKGROUND_CALL_TEXT =
+  "Still running: its script went on in the background.";
 
 export interface NestedCallSummary {
   id: number;
@@ -308,10 +326,15 @@ export interface RunTranslatorArgs {
   startEntryId: number;
   nested?: NestedCallsOfConversation;
   warnings?: readonly { summary: string; details: string }[];
+  providerInput?: string;
 }
 
-function toolKey(callId: string): string {
+export function toolKey(callId: string): string {
   return `tool:${callId}`;
+}
+
+export function pictureKey(callId: string, index: number): string {
+  return `picture:${callId}:${index}`;
 }
 
 function keyOf(key: string, item: TextItem | ToolItem) {
@@ -480,6 +503,9 @@ export class RunTranslator {
       });
     }
     out.push({ kind: "turn.open" });
+    if (this.#args.providerInput !== undefined) {
+      out.push({ kind: "input.provider", text: this.#args.providerInput });
+    }
     for (const warning of this.#args.warnings ?? []) {
       out.push({ kind: "provider.warning", ...warning, vouchedTurn: true });
     }
@@ -499,6 +525,12 @@ export class RunTranslator {
 
   #entry(entry: TranscriptEntry, view: RunView, out: ThreadDelta[]): void {
     this.#steer(steerRequestIdOf(entry), out);
+    if (entry.kind === NOTICE_ENTRY_KIND) {
+      if (typeof entry.data?.text === "string" && entry.data.text !== "") {
+        out.push({ kind: "input.provider", text: entry.data.text });
+      }
+      return;
+    }
     if (entry.kind === COMPACTION_ENTRY_KIND) {
       if (this.#compacting) {
         this.#compacting = false;
@@ -792,6 +824,7 @@ export class RunTranslator {
       }
       const cancelled =
         summary?.status === "cancelled" || summary?.status === "running";
+      const background = summary?.status === BACKGROUND_CALL_STATUS;
       this.#closeTool(
         key,
         item,
@@ -801,8 +834,10 @@ export class RunTranslator {
                 summary?.error ??
                 (cancelled
                   ? "The script ended before this call finished, so it was stopped."
-                  : item.output),
-              isError: summary?.status !== "ok",
+                  : background
+                    ? `${item.output}${item.output.length === 0 || item.output.endsWith("\n") ? "" : "\n"}${BACKGROUND_CALL_TEXT}`
+                    : item.output),
+              isError: summary?.status !== "ok" && !background,
               details: null,
               durationMs: summary?.durationMs,
               codes: cancelled || summary === undefined ? ["aborted"] : [],
@@ -852,7 +887,8 @@ export class RunTranslator {
       return;
     }
     if (item.presenter.liveOutput === "progress") {
-      const message = output.trimEnd().split("\n").at(-1) ?? "";
+      const trimmed = output.trimEnd();
+      const message = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
       if (item.progress.has(message)) {
         return;
       }
@@ -891,5 +927,17 @@ export class RunTranslator {
       },
       out,
     );
+    this.#pictures(callId, message.details, out);
+  }
+
+  #pictures(callId: string, details: unknown, out: ThreadDelta[]): void {
+    shownPicturesOf(details).forEach((picture, index) => {
+      const key = { providerItemId: pictureKey(callId, index) };
+      const item = { type: "imageView" as const, path: picture.path };
+      out.push(
+        { kind: "item.open", key, item },
+        { kind: "item.close", key, item, status: "completed" },
+      );
+    });
   }
 }

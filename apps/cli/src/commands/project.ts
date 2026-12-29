@@ -66,6 +66,7 @@ interface ProjectDiscoveryCommandOptions {
   limit?: string;
   provider?: string;
   query?: string;
+  thread?: string;
 }
 
 function addProjectWorkspaceRoutingOptions(command: Command): Command {
@@ -74,7 +75,7 @@ function addProjectWorkspaceRoutingOptions(command: Command): Command {
     .option("--host <id-or-name>", "Alias for --machine")
     .option(
       "--environment <id>",
-      "Environment workspace (mutually exclusive with machine)",
+      "Environment folder (mutually exclusive with machine)",
     );
 }
 
@@ -487,7 +488,7 @@ export function registerProjectCommands(
     );
 
   addProjectWorkspaceRoutingOptions(project.command("paths <id>"))
-    .description("Search project workspace files and directories")
+    .description("Search files and directories in a project folder")
     .option("--query <query>", "Fuzzy path query")
     .option("--limit <count>", "Maximum paths")
     .option("--json", "Print machine-readable JSON output")
@@ -509,6 +510,7 @@ export function registerProjectCommands(
   addProjectWorkspaceRoutingOptions(project.command("commands <id>"))
     .description("List provider commands and skills available to a project")
     .requiredOption("--provider <id>", "Provider ID")
+    .option("--thread <id>", "List what this thread's session would see")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (id: string, opts: ProjectDiscoveryCommandOptions) => {
@@ -516,6 +518,7 @@ export function registerProjectCommands(
         const result = await createCliBbSdk(getUrl()).projects.commands({
           projectId: id,
           provider: opts.provider ?? "",
+          ...(opts.thread !== undefined ? { threadId: opts.thread } : {}),
           ...(await resolveMachineEnvironmentRouting(opts, serverUrl)),
         });
         printJsonResult(result);
@@ -523,7 +526,7 @@ export function registerProjectCommands(
     );
 
   addProjectWorkspaceRoutingOptions(project.command("files <id>"))
-    .description("List files in a project workspace")
+    .description("List files in a project folder")
     .option("--query <query>", "Fuzzy file query")
     .option("--limit <count>", "Maximum files")
     .option("--json", "Print machine-readable JSON output")
@@ -541,7 +544,7 @@ export function registerProjectCommands(
     );
 
   addProjectWorkspaceRoutingOptions(project.command("content <id> <path>"))
-    .description("Read project workspace file content")
+    .description("Read file content from a project folder")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
@@ -866,12 +869,13 @@ export function registerProjectCommands(
             projectId,
             sourceId: projectSource.id,
           });
-          const updated = await sdk.projects.sources.experimental_folders.update({
-            projectId,
-            sourceId: projectSource.id,
-            folderId: target.id,
-            path: newPath,
-          });
+          const updated =
+            await sdk.projects.sources.experimental_folders.update({
+              projectId,
+              sourceId: projectSource.id,
+              folderId: target.id,
+              path: newPath,
+            });
           if (outputJson(opts, updated)) return;
           console.log(
             `Project folder updated: ${updated.id}  ${target.path} -> ${updated.path}`,

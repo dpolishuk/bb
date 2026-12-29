@@ -46,9 +46,11 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           selection=$(node scripts/plan-ci.mjs --full)
-          if [[ -n "$PR_HEAD_SHA" && -n "$BASE_SHA" ]]; then
+          if [[ -n "$BASE_SHA" ]]; then
             if git fetch --no-tags --depth=1 origin "$BASE_SHA" && npx --yes turbo@2.10.12 query affected --base "$BASE_SHA" --head HEAD > "$RUNNER_TEMP/ci-affected.json"; then
-              selection=$(node scripts/plan-ci.mjs --base "$BASE_SHA" --affected "$RUNNER_TEMP/ci-affected.json")
+              args=()
+              if [[ -z "$PR_HEAD_SHA" ]]; then args+=(--full); fi
+              selection=$(node scripts/plan-ci.mjs "${args[@]}" --base "$BASE_SHA" --affected "$RUNNER_TEMP/ci-affected.json")
             else
               echo "::warning::Change detection failed; running full CI."
             fi
@@ -103,7 +105,7 @@ jobs:
     name: Warm Windows dependencies
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: blacksmith-4vcpu-windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 15
     continue-on-error: true
     permissions:
       contents: read
@@ -129,7 +131,7 @@ jobs:
           'P:\pnpm-cli' >> $env:GITHUB_PATH
       - name: Populate dependency image
         if: steps.dependencies.outputs.active == 'true'
-        timeout-minutes: 5
+        timeout-minutes: 10
         shell: bash
         run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts --filter '!@bb/mobile'
       - name: Detach populated dependency image
@@ -466,7 +468,7 @@ jobs:
             ' "$selection")
             filters=(--filter bb --filter '@bb/app...' --filter '@bb/db...')
             if [[ "$OTHER_PACKAGES_SHARD" == "true" ]]; then
-              filters+=(--filter '@bb/server...' --filter '@bb/cli...' --filter 'bb-plugin-provider-*...')
+              filters+=(--filter '@bb/server...' --filter '@bb/cli...' --filter 'bb-plugin-*...')
             fi
             while IFS= read -r package; do
               [[ -z "$package" ]] && continue
@@ -580,7 +582,7 @@ jobs:
 
   checks:
     needs: plan
-    if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded }}
+    if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded || fromJSON(needs.plan.outputs.selection).pluginRegression }}
     name: Checks (ubuntu-latest, Node 22.x)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -635,8 +637,8 @@ jobs:
       # so turbo's default of ten concurrent tasks only adds contention here.
       # Measured pinned to 4 CPUs, two rounds each: 96 s / 110 s at the
       # default vs 90 s / 58 s at four.
-      - name: Build plugin SDK for version validation
-        if: ${{ fromJSON(needs.plan.outputs.selection).sdkBuild }}
+      - name: Build plugin SDK for version validation and regression checks
+        if: ${{ fromJSON(needs.plan.outputs.selection).sdkBuild || fromJSON(needs.plan.outputs.selection).pluginRegression }}
         run: pnpm exec turbo run build --filter=@get-bb/plugin-sdk --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --concurrency=4
 
       # A published version whose packed files or consumer-facing manifest
@@ -648,16 +650,32 @@ jobs:
           # +e so the exit code can be inspected: GitHub's default shell runs
           # with -e, which would abort the step before the exit-2 check.
           set +e
-          node packages/plugin-sdk/scripts/check-npm-version-guard.mjs
-          guard_exit=$?
-          set -e
-          if [[ "$guard_exit" -eq 2 ]]; then
-            echo "::warning::Skipping the plugin SDK npm version guard: the npm registry was unreachable."
-            exit 0
-          fi
-          exit "$guard_exit"
+          failed=0
+          for args in "" "--api" "--contracts"; do
+            node packages/plugin-sdk/scripts/check-npm-version-guard.mjs $args
+            guard_exit=$?
+            if [[ "$guard_exit" -eq 2 ]]; then
+              echo "::warning::Skipping an npm version guard: the npm registry was unreachable."
+            elif [[ "$guard_exit" -ne 0 ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Run archived plugin bundles against the current SDK
+        if: ${{ fromJSON(needs.plan.outputs.selection).pluginRegression }}
+        run: node packages/plugin-sdk/scripts/regression/archives.mjs
+
+      - name: Compare plugin behavior with the base revision
+        if: ${{ fromJSON(needs.plan.outputs.selection).pluginRegression && needs.plan.outputs.base != '' }}
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          node packages/plugin-sdk/scripts/regression/compare.mjs --base "$BASE_SHA"
 
       - name: Build
+        if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded }}
         run: pnpm exec turbo run build ${{ fromJSON(needs.plan.outputs.selection).buildFilters }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
 
       # Guards the JavaScript that blocks first paint in the web app, and the
@@ -869,9 +887,11 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/render-invariants/package.json') }}
 
+      # Without --with-deps: the runner image already has Chromium's libraries, and the
+      # apt-get update it triggers can spend the whole timeout on a stalled Ubuntu mirror.
       - name: Install Chromium
         timeout-minutes: 5
-        run: pnpm --filter @bb/render-invariants exec playwright-core install --with-deps --only-shell chromium
+        run: pnpm --filter @bb/render-invariants exec playwright-core install --only-shell chromium
 
       - name: Check render invariants
         run: pnpm exec turbo run test:render-invariants --filter=@bb/render-invariants --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
@@ -1001,6 +1021,46 @@ jobs:
       - name: Bound saved Turbo cache
         if: steps.selection.outputs.count != '0'
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024
+
+  mcp-gateway-conformance:
+    name: MCP gateway conformance${{ matrix.suffix }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).mcpGateway }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: blacksmith-4vcpu-ubuntu-2404
+            suffix: ""
+            timeout: 10
+          - os: blacksmith-6vcpu-macos-15
+            suffix: " (macOS)"
+            timeout: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-pnpm
+      - name: Install dependencies
+        timeout-minutes: 5
+        env:
+          PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --filter '!@bb/mobile'
+      - name: Run server and client conformance
+        run: pnpm --filter bb-plugin-bb--mcp-gateway conformance
+      - name: Run the gateway plugin's tests on macOS
+        if: runner.os == 'macOS'
+        run: pnpm exec turbo run test --filter=bb-plugin-bb--mcp-gateway --output-logs=new-only
 
   provider-model-listing:
     needs: plan
@@ -1208,3 +1268,57 @@ jobs:
 
       - name: Bound saved Turbo cache
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb ${{ runner.os == 'macOS' && '256' || '1024' }} --keep-run-summaries .turbo/runs
+
+  # publish-bb-app.yml builds bb-app on Node 24 and relies on this CI run for its
+  # tests, while the other test jobs use Node 22.
+  node-24-tests:
+    name: Node 24 tests (${{ matrix.shard }}/2, ubuntu-latest)
+    needs: plan
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup workspace tools
+        uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: "24.x"
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: Restore workspace caches
+        id: cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-workspace
+        with:
+          node-version: "24.x"
+          cache-prefix: node-24-tests-${{ matrix.shard }}
+
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-pnpm
+
+      - name: Install dependencies
+        timeout-minutes: 5
+        env:
+          TURBO_CACHE_RESTORE_OUTCOME: ${{ steps.cache.outcome }}
+          PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --filter '!@bb/mobile'
+
+      - name: Test
+        env:
+          BB_CI_TEST_SHARD: ${{ matrix.shard }}/2
+          VITEST_MAX_WORKERS: "4"
+        run: pnpm exec turbo run test --filter=@bb/server --filter=@bb/config --filter=bb-app --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
+
+      - name: Bound saved Turbo cache
+        run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024

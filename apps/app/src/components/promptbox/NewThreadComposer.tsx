@@ -1,8 +1,6 @@
+import { useThreads } from "@/hooks/queries/thread-queries";
 import { createCoreComposerActions } from "@/lib/plugin-composer-handle";
-import {
-  readPendingAttachmentUploads,
-  usePendingAttachmentUploads,
-} from "./usePendingAttachmentUploads";
+import { usePendingAttachmentUploads } from "./usePendingAttachmentUploads";
 import {
   useInitialPromptDraft,
   type InitialPromptSeed,
@@ -17,8 +15,8 @@ import {
 } from "./server-placed-provider";
 import { Button } from "@bb/shared-ui/button";
 import { recordTelemetryEvent } from "@/components/onboarding/onboarding-telemetry";
-import { operationFailureReason } from "@/components/onboarding/onboarding-model";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { operationFailureReason } from "@/components/onboarding/operation-failure-reason";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 import {
   useCallback,
   useEffect,
@@ -95,10 +93,9 @@ import {
 import { newThreadEnvironmentArgsToSeed } from "@/components/plugin/new-thread-environment-seed";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
-import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-queries";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
 import {
   selectHosts,
   selectPrimaryHost,
@@ -379,6 +376,8 @@ export function resolveNewThreadSubmitDisabledReason(
   return resolveNewThreadBlocker(args)?.message ?? null;
 }
 
+const UPLOADING_ATTACHMENTS = "Uploading attachments...";
+
 export function resolveNewThreadBlocker({
   environmentProviderInputsBlocker,
   environmentSetupRequiredReason,
@@ -401,7 +400,7 @@ export function resolveNewThreadBlocker({
   if (isCopyingAttachments) {
     return pending("Moving attachments to the selected project...");
   }
-  if (isUploading) return pending("Uploading attachments...");
+  if (isUploading) return pending(UPLOADING_ATTACHMENTS);
   if (projectDefaultsUnavailable) {
     return projectDefaultsStatus === "error"
       ? {
@@ -627,66 +626,6 @@ async function applyNewThreadComposerSelection(
   return readNewThreadComposerSelection(state);
 }
 
-async function uploadNewThreadAttachments({
-  files,
-  projectId,
-  promptDraft,
-  uploadPromptAttachment,
-  startUploads,
-  finishUploads,
-  currentUploadTargetRef,
-  setAttachmentError,
-}: {
-  files: File[];
-  projectId: string;
-  promptDraft: PromptDraftController;
-  uploadPromptAttachment: Pick<
-    ReturnType<typeof useUploadPromptAttachment>,
-    "mutateAsync"
-  >;
-  startUploads: ReturnType<typeof usePendingAttachmentUploads>["startUploads"];
-  finishUploads: ReturnType<
-    typeof usePendingAttachmentUploads
-  >["finishUploads"];
-  currentUploadTargetRef: RefObject<string>;
-  setAttachmentError: (error: string | null) => void;
-}): Promise<PromptDraftAttachment[]> {
-  const added: PromptDraftAttachment[] = [];
-  if (!projectId || files.length === 0) return added;
-  const capturedTarget = `${projectId}\0${promptDraft.storageKey}`;
-  setAttachmentError(null);
-  const uploads = startUploads(files);
-  try {
-    for (const upload of uploads) {
-      try {
-        const uploaded = await uploadPromptAttachment.mutateAsync({
-          projectId,
-          file: upload.file,
-        });
-        promptDraft.addAttachment(uploaded);
-        if (currentUploadTargetRef.current === capturedTarget) {
-          added.push(uploaded);
-        }
-      } catch (error) {
-        if (currentUploadTargetRef.current === capturedTarget) {
-          setAttachmentError(
-            getMutationErrorMessage({
-              error,
-              fallbackMessage: "Attachment upload failed",
-            }),
-          );
-        }
-        break;
-      } finally {
-        finishUploads([upload]);
-      }
-    }
-  } finally {
-    finishUploads(uploads);
-  }
-  return added;
-}
-
 async function moveDraftToProject({
   nextProjectId,
   projectId,
@@ -871,15 +810,35 @@ export function NewThreadComposer({
     () => new Map(availableHosts.map((host) => [host.id, host])),
     [availableHosts],
   );
+  const [requestedReuseOptions, setRequestedReuseOptions] = useState(false);
+  const hasPartialNavigation = sidebarNavigationQuery.data?.page !== undefined;
+  const projectThreadQuery = useThreads(
+    { projectId, archived: false },
+    {
+      enabled:
+        hasPartialNavigation &&
+        requestedReuseOptions &&
+        sidebarNavigationSettled,
+    },
+  );
   const projectThreads = useMemo(() => {
     const navigation = sidebarNavigationQuery.data;
     if (!navigation) return undefined;
+    if (hasPartialNavigation && projectThreadQuery.data !== undefined) {
+      return projectThreadQuery.data;
+    }
     if (isProjectless) return navigation.personalProject.threads;
     return navigation.projects.find((project) => project.id === projectId)
       ?.threads;
-  }, [isProjectless, projectId, sidebarNavigationQuery.data]);
+  }, [
+    hasPartialNavigation,
+    isProjectless,
+    projectId,
+    projectThreadQuery.data,
+    sidebarNavigationQuery.data,
+  ]);
   const reuseThreadOptionsLoading =
-    projectThreads === undefined && !sidebarNavigationSettled;
+    !sidebarNavigationSettled || projectThreadQuery.isLoading;
   const threadDerivedReuseOptions = useMemo(
     () =>
       buildReuseThreadOptions(
@@ -939,7 +898,7 @@ export function NewThreadComposer({
     ],
   );
   const { providers: machineProviders } = useSystemMachineProviders();
-  const pluginList = usePluginList({ enabled: true });
+  const pluginList = usePluginShellSummary();
 
   const seedSignature = JSON.stringify([
     projectId,
@@ -975,6 +934,7 @@ export function NewThreadComposer({
   const selectedReuseEnvironmentRow =
     selectedReuseLookupId !== null &&
     selectedReuseEnvironmentQuery.data?.id === selectedReuseLookupId &&
+    selectedReuseEnvironmentQuery.data.projectId === projectId &&
     selectedReuseEnvironmentQuery.data.status !== "destroyed"
       ? selectedReuseEnvironmentQuery.data
       : null;
@@ -1396,6 +1356,13 @@ export function NewThreadComposer({
   const providerMachine = providerSelection?.machine ?? null;
   const providerHostId =
     providerMachine?.type === "existing" ? providerMachine.hostId : null;
+  const missingCheckoutHost =
+    providerHostId !== null &&
+    currentProject !== undefined &&
+    selectedEnvironmentProvider?.requires.projectCheckout &&
+    !findLocalPathProjectSourceForHost(projectSources, providerHostId)
+      ? machineByHostId.get(providerHostId)
+      : undefined;
   const selectedProviderMachineUnavailable =
     providerHostId !== null &&
     !(
@@ -1473,7 +1440,7 @@ export function NewThreadComposer({
   const configurationPlugin =
     configurationMachineProvider === undefined
       ? undefined
-      : pluginList.data?.plugins.find(
+      : pluginList.data?.find(
           (plugin) => plugin.id === configurationMachineProvider.pluginId,
         );
   const setupRequiredProvider =
@@ -1728,40 +1695,43 @@ export function NewThreadComposer({
     if (!initialPromptDraft?.text) return;
     seedInitialPrompt(initialPromptDraft);
   }, [initialPromptDraft, seedInitialPrompt]);
-  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [isCopyingAttachments, setIsCopyingAttachments] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isCopyingAttachmentsRef = useRef(false);
   const isSubmittingRef = useRef(false);
-  const uploadPromptAttachment = useUploadPromptAttachment();
-  const uploadTargetKey = `${projectId}\0${promptDraft.storageKey}`;
-  const { pendingUploads, startUploads, finishUploads } =
-    usePendingAttachmentUploads(uploadTargetKey);
+  const {
+    pendingUploads,
+    getPendingCount,
+    startBatch,
+    attachmentError,
+    setAttachmentError,
+  } = usePendingAttachmentUploads(promptDraft, projectId);
   const isUploading = pendingUploads.length > 0;
-  const currentUploadTargetRef = useRef(uploadTargetKey);
-  useEffect(() => {
-    currentUploadTargetRef.current = uploadTargetKey;
-  }, [uploadTargetKey]);
   const handleAttachFiles = useCallback(
-    (files: File[]) =>
-      uploadNewThreadAttachments({
-        files,
-        projectId,
-        promptDraft,
-        uploadPromptAttachment,
-        startUploads,
-        finishUploads,
-        currentUploadTargetRef,
-        setAttachmentError,
-      }),
-    [
-      projectId,
-      promptDraft,
-      uploadPromptAttachment,
-      startUploads,
-      finishUploads,
-      setAttachmentError,
-    ],
+    async (files: File[]) => {
+      const batch = startBatch(files);
+      if (!batch) return [];
+      const added: PromptDraftAttachment[] = [];
+      for (const item of batch.uploads) {
+        try {
+          const uploaded = await batch.upload(item);
+          if (uploaded) added.push(uploaded);
+        } catch (error) {
+          batch.finish();
+          if (batch.isCurrent()) {
+            setAttachmentError(
+              getMutationErrorMessage({
+                error,
+                fallbackMessage: "Attachment upload failed",
+              }),
+            );
+          }
+          break;
+        }
+      }
+      return added;
+    },
+    [startBatch, setAttachmentError],
   );
   const changeProject = useCallback(
     async (nextProjectId: string | null): Promise<ProjectChangeOutcome> => {
@@ -1772,8 +1742,7 @@ export function NewThreadComposer({
       }
       if (
         isCopyingAttachmentsRef.current ||
-        readPendingAttachmentUploads(currentUploadTargetRef.current).length >
-          0 ||
+        getPendingCount() > 0 ||
         isSubmittingRef.current
       ) {
         return "refused";
@@ -1792,6 +1761,7 @@ export function NewThreadComposer({
       });
     },
     [
+      getPendingCount,
       onProjectChange,
       projectId,
       promptDraft,
@@ -1954,9 +1924,12 @@ export function NewThreadComposer({
     ) => {
       const submittedDraft = promptDraft.getCurrent();
       const input = promptDraftToInput(submittedDraft);
+      const blocker =
+        blockedReason ??
+        submissionReadinessReason ??
+        (getPendingCount() > 0 ? UPLOADING_ATTACHMENTS : null);
       if (
-        blockedReason !== null ||
-        submissionReadinessReason !== null ||
+        blocker !== null ||
         input.length === 0 ||
         isSubmittingRef.current ||
         projectDefaultsUnavailable ||
@@ -1965,8 +1938,7 @@ export function NewThreadComposer({
         !selectedThreadModel
       ) {
         throw new Error(
-          blockedReason ??
-            submissionReadinessReason ??
+          blocker ??
             (input.length === 0
               ? "Type a message first."
               : "This composer is not ready to submit yet."),
@@ -2009,6 +1981,7 @@ export function NewThreadComposer({
     [
       clearReuseEnvironment,
       executionInputSources,
+      getPendingCount,
       onSubmit,
       permissionMode,
       projectDefaultsUnavailable,
@@ -2066,6 +2039,7 @@ export function NewThreadComposer({
     [changeEnvironment],
   );
   const handleSelectReuse = useCallback(() => {
+    setRequestedReuseOptions(true);
     changeEnvironment(REUSE_VALUE_WITHOUT_ENVIRONMENT);
   }, [changeEnvironment]);
 
@@ -2266,7 +2240,24 @@ export function NewThreadComposer({
                   onChange={setSessionOption}
                 />
               ),
-            environmentProviderInputsSlot,
+            environmentProviderInputsSlot:
+              missingCheckoutHost?.status === "connected" &&
+              options.onRequestMachineSetup ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={locks.environment}
+                  aria-label={`No checkout · Set up on ${missingCheckoutHost.name}`}
+                  onClick={() =>
+                    options.onRequestMachineSetup?.(missingCheckoutHost)
+                  }
+                >
+                  No checkout · Set up
+                </Button>
+              ) : (
+                environmentProviderInputsSlot
+              ),
             machineProviderInputsSlot: machineProviderInputs.control,
             banner:
               options.banner ??
@@ -2466,6 +2457,7 @@ export function NewThreadComposer({
       environmentSetupRequiredReason,
       navigate,
       environmentProviderInputsSlot,
+      missingCheckoutHost,
       machineProviderInputs.control,
       inputsControlProviderIds,
       providerHostId,

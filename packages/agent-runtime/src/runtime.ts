@@ -68,6 +68,7 @@ import { RuntimeBackgroundWorkState } from "./runtime-background-work-state.js";
 import { RuntimeTurnState } from "./runtime-turn-state.js";
 import type {
   AgentRuntimeContributedEnvEntry,
+  AgentRuntimeMcpServer,
   AgentRuntime,
   AgentRuntimeProviderRecoveryHint,
   AgentRuntimeBridgeLaunch,
@@ -85,6 +86,12 @@ import {
   type DroppedThreadEnvironmentContribution,
   type ResolvedThreadEnvironmentEntry,
 } from "./thread-shell-environment.js";
+import {
+  localAccessEnvironment,
+  resolveThreadMcpServers,
+  toolsForSession,
+  type DroppedThreadMcpServer,
+} from "./thread-mcp-servers.js";
 import {
   bridgeLaunchProcessKey,
   providerProcessKey,
@@ -223,6 +230,7 @@ interface ThreadRuntimeConfig {
   skillRoots: readonly AgentRuntimeSkillRoot[];
   contributedEnv: readonly AgentRuntimeContributedEnvEntry[];
   dynamicTools?: DynamicTool[];
+  mcpServers: readonly AgentRuntimeMcpServer[];
   environmentId: string;
   instructionMode: InstructionMode;
   instructions?: string;
@@ -306,26 +314,55 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   >();
   const turnStartWatchdogThresholdMs =
     options.turnStartWatchdog?.thresholdMs ?? 120_000;
-  const turnStartWatchdogTimer = setInterval(() => {
-    const nowMs = Date.now();
-    for (const [threadId, entry] of pendingTurnStarts) {
-      if (
-        entry.watchdogFired ||
-        nowMs - entry.sinceMs < turnStartWatchdogThresholdMs
-      ) {
-        continue;
+  let turnStartWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  function syncTurnStartWatchdogTimer(): void {
+    if (pendingTurnStarts.size === 0) {
+      if (turnStartWatchdogTimer !== null) {
+        clearInterval(turnStartWatchdogTimer);
+        turnStartWatchdogTimer = null;
       }
-      entry.watchdogFired = true;
-      options.onEvent({
-        type: "system/error",
-        threadId,
-        scope: { kind: "thread" },
-        code: "provider_turn_start_timeout",
-        message: `The provider accepted a turn but did not start it within ${Math.round(turnStartWatchdogThresholdMs / 1000)}s. The request may be stalled; stopping the thread interrupts it.`,
-      });
+      return;
     }
-  }, options.turnStartWatchdog?.intervalMs ?? 15_000);
-  turnStartWatchdogTimer.unref?.();
+    if (turnStartWatchdogTimer !== null) {
+      return;
+    }
+    turnStartWatchdogTimer = setInterval(() => {
+      const nowMs = Date.now();
+      for (const [threadId, entry] of pendingTurnStarts) {
+        if (
+          entry.watchdogFired ||
+          nowMs - entry.sinceMs < turnStartWatchdogThresholdMs
+        ) {
+          continue;
+        }
+        entry.watchdogFired = true;
+        options.onEvent({
+          type: "system/error",
+          threadId,
+          scope: { kind: "thread" },
+          code: "provider_turn_start_timeout",
+          message: `The provider accepted a turn but did not start it within ${Math.round(turnStartWatchdogThresholdMs / 1000)}s. The request may be stalled; stopping the thread interrupts it.`,
+        });
+      }
+    }, options.turnStartWatchdog?.intervalMs ?? 15_000);
+    turnStartWatchdogTimer.unref?.();
+  }
+  function setPendingTurnStart(
+    threadId: string,
+    entry: { clientRequestId: string; sinceMs: number; watchdogFired: boolean },
+  ): void {
+    pendingTurnStarts.set(threadId, entry);
+    syncTurnStartWatchdogTimer();
+  }
+  function deletePendingTurnStart(threadId: string): void {
+    if (pendingTurnStarts.delete(threadId)) {
+      syncTurnStartWatchdogTimer();
+    }
+  }
+  function clearPendingTurnStarts(): void {
+    pendingTurnStarts.clear();
+    syncTurnStartWatchdogTimer();
+  }
   const threadOperationCounts = new Map<string, number>();
   const stagedThreadRewinds = new Map<string, StagedThreadRewind>();
   const suppressedThreadEventIds = new Set<string>();
@@ -766,7 +803,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     threadsAwaitingBridgeRestart.delete(threadId);
     threadsRetryingBridgeRestartOnIdle.delete(threadId);
     idleProviderSessionSinceMsByThreadId.delete(threadId);
-    pendingTurnStarts.delete(threadId);
+    deletePendingTurnStart(threadId);
     threadGoalState.clearThread(threadId);
     threadRuntimeConfigs.delete(threadId);
   }
@@ -916,20 +953,20 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           pendingTurnStart.clientRequestId,
         );
       }
-      pendingTurnStarts.delete(event.threadId);
+      deletePendingTurnStart(event.threadId);
       markProviderSessionNotIdle(event.threadId);
       return;
     }
 
     if (event.type === "turn/completed") {
-      pendingTurnStarts.delete(event.threadId);
+      deletePendingTurnStart(event.threadId);
       markHostedProviderSessionIdle(event.threadId);
       resolveTurnWaitersIfSettled(event.threadId);
       return;
     }
 
     if (event.type === "provider/error" && event.willRetry !== true) {
-      pendingTurnStarts.delete(event.threadId);
+      deletePendingTurnStart(event.threadId);
       markHostedProviderSessionIdle(event.threadId);
       resolveTurnWaitersIfSettled(event.threadId);
     }
@@ -1160,6 +1197,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       ...(currentConfig.dynamicTools !== undefined
         ? { dynamicTools: currentConfig.dynamicTools }
         : {}),
+      mcpServers: currentConfig.mcpServers,
       instructionMode: currentConfig.instructionMode,
     });
   }
@@ -1267,7 +1305,55 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     }
   }
 
+  function resolveSessionMcpServers(args: {
+    adapter: { acceptsHttpMcpServers: boolean };
+    mcpServers: readonly AgentRuntimeMcpServer[];
+    providerId: string;
+    threadId: string;
+  }): ReturnType<typeof resolveThreadMcpServers> {
+    if (args.mcpServers.length === 0) {
+      return { servers: [], dropped: [], plugins: new Set() };
+    }
+    if (!args.adapter.acceptsHttpMcpServers) {
+      options.onStderr?.(
+        `Provider "${args.providerId}" does not accept HTTP MCP servers; not attaching ${args.mcpServers.map((server) => `"${server.name}"`).join(", ")}.`,
+        args.threadId,
+      );
+      return { servers: [], dropped: [], plugins: new Set() };
+    }
+    return resolveThreadMcpServers(
+      args.mcpServers,
+      options.shellEnv,
+      currentLocalAccessToken() !== null,
+    );
+  }
+
+  function emitDroppedMcpServers(args: {
+    dropped: readonly DroppedThreadMcpServer[];
+    providerThreadId: string;
+    threadId: string;
+  }): void {
+    for (const server of args.dropped) {
+      options.onEvent({
+        type: "provider/warning",
+        threadId: args.threadId,
+        providerThreadId: args.providerThreadId,
+        category: "config",
+        summary: `Dropped MCP server "${server.name}" from plugin "${server.plugin}".`,
+        details:
+          "BB_SERVER_URL is unavailable, so its plugin route has no address on this machine.",
+        scope: { kind: "thread" },
+      });
+    }
+  }
+
+  function currentLocalAccessToken(): string | null {
+    return options.localAccessToken?.() ?? null;
+  }
+
   function resolveRuntimeThreadEnvironment(args: {
+    adapter: { acceptsHttpMcpServers: boolean };
+    mcpServers: readonly AgentRuntimeMcpServer[];
     contributedEnv: readonly AgentRuntimeContributedEnvEntry[];
     environmentId: string;
     projectId?: string;
@@ -1277,7 +1363,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     envVars: Record<string, string>;
     entries: ResolvedThreadEnvironmentEntry[];
   } {
-    return resolveThreadEnvironment({
+    const resolved = resolveThreadEnvironment({
       baseShellEnv: options.shellEnv,
       contributedEnv: args.contributedEnv,
       environmentId: args.environmentId,
@@ -1288,6 +1374,18 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       }),
       threadId: args.threadId,
     });
+    if (!args.adapter.acceptsHttpMcpServers) return resolved;
+    return {
+      ...resolved,
+      envVars: {
+        ...resolved.envVars,
+        ...localAccessEnvironment({
+          mcpServers: args.mcpServers,
+          baseShellEnv: options.shellEnv,
+          localAccessToken: currentLocalAccessToken(),
+        }),
+      },
+    };
   }
 
   function emitTranslatedEvents(args: EmitTranslatedEventsArgs): void {
@@ -1676,6 +1774,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options: execOpts,
       instructions,
       dynamicTools,
+      mcpServers = [],
       instructionMode = "append",
       fork,
     }) {
@@ -1703,9 +1802,17 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             providerId,
           });
           const resolvedEnvironment = resolveRuntimeThreadEnvironment({
+            adapter: proc.adapter,
+            mcpServers: mcpServers,
             contributedEnv,
             environmentId,
             projectId,
+            threadId,
+          });
+          const sessionMcpServers = resolveSessionMcpServers({
+            adapter: proc.adapter,
+            mcpServers,
+            providerId,
             threadId,
           });
           threadIdentityRegistry.registerThreadProvider({
@@ -1720,6 +1827,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             skillRoots: sessionSkillRoots,
             contributedEnv,
             dynamicTools,
+            mcpServers,
             environmentId,
             envVars: resolvedEnvironment.envVars,
             instructionMode,
@@ -1752,7 +1860,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                     }
                   : {}),
                 options: providerExecutionContext,
-                dynamicTools,
+                dynamicTools: toolsForSession(
+                  dynamicTools,
+                  sessionMcpServers.plugins,
+                ),
+                mcpServers: sessionMcpServers.servers,
                 instructionMode,
               }
             : {
@@ -1760,7 +1872,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                 threadId,
                 cwd: options.workspacePath,
                 options: providerExecutionContext,
-                dynamicTools,
+                dynamicTools: toolsForSession(
+                  dynamicTools,
+                  sessionMcpServers.plugins,
+                ),
+                mcpServers: sessionMcpServers.servers,
                 instructionMode,
               };
           let resolved: string;
@@ -1795,6 +1911,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             emitResolvedProviderEnvironment({
               droppedContributions: resolvedEnvironment.droppedContributions,
               entries: resolvedEnvironment.entries,
+              providerThreadId: resolved,
+              threadId,
+            });
+            emitDroppedMcpServers({
+              dropped: sessionMcpServers.dropped,
               providerThreadId: resolved,
               threadId,
             });
@@ -1843,6 +1964,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options: execOpts,
       instructions,
       dynamicTools,
+      mcpServers = [],
       instructionMode = "append",
     }) {
       const existing = stagedThreadRewinds.get(leaseId);
@@ -1891,9 +2013,17 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           let providerThreadIdForCleanup: string | undefined;
           try {
             const resolvedEnvironment = resolveRuntimeThreadEnvironment({
+              adapter: proc.adapter,
+              mcpServers: mcpServers,
               contributedEnv,
               environmentId,
               projectId,
+              threadId,
+            });
+            const rewindMcpServers = resolveSessionMcpServers({
+              adapter: proc.adapter,
+              mcpServers,
+              providerId,
               threadId,
             });
             const adapterCommand: AdapterCommand = {
@@ -1909,7 +2039,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                 execOpts,
                 instructions,
               }),
-              dynamicTools,
+              dynamicTools: toolsForSession(
+                dynamicTools,
+                rewindMcpServers.plugins,
+              ),
+              mcpServers: rewindMcpServers.servers,
               instructionMode,
             };
             const command = requireProviderRequestPlan({
@@ -2018,6 +2152,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       options: execOpts,
       instructions,
       dynamicTools,
+      mcpServers = [],
       instructionMode = "append",
     }) {
       return runThreadOperation({
@@ -2054,9 +2189,17 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             );
           }
           const resolvedEnvironment = resolveRuntimeThreadEnvironment({
+            adapter: proc.adapter,
+            mcpServers: mcpServers,
             contributedEnv,
             environmentId,
             projectId,
+            threadId,
+          });
+          const sessionMcpServers = resolveSessionMcpServers({
+            adapter: proc.adapter,
+            mcpServers,
+            providerId,
             threadId,
           });
           threadIdentityRegistry.registerThreadProvider({
@@ -2071,6 +2214,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             skillRoots: sessionSkillRoots,
             contributedEnv,
             dynamicTools,
+            mcpServers,
             environmentId,
             envVars: resolvedEnvironment.envVars,
             instructionMode,
@@ -2100,7 +2244,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               execOpts,
               instructions,
             }),
-            dynamicTools,
+            dynamicTools: toolsForSession(
+              dynamicTools,
+              sessionMcpServers.plugins,
+            ),
+            mcpServers: sessionMcpServers.servers,
             instructionMode,
           };
           const plan = proc.adapter.buildCommandPlan(adapterCommand);
@@ -2137,6 +2285,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             emitResolvedProviderEnvironment({
               droppedContributions: resolvedEnvironment.droppedContributions,
               entries: resolvedEnvironment.entries,
+              providerThreadId: resolved,
+              threadId,
+            });
+            emitDroppedMcpServers({
+              dropped: sessionMcpServers.dropped,
               providerThreadId: resolved,
               threadId,
             });
@@ -2184,6 +2337,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           const resolvedContributedEnv =
             contributedEnv ?? currentConfig.contributedEnv;
           const resolvedEnvironment = resolveRuntimeThreadEnvironment({
+            adapter: proc.adapter,
+            mcpServers: currentConfig.mcpServers,
             contributedEnv: resolvedContributedEnv,
             environmentId: currentConfig.environmentId,
             projectId: currentConfig.projectId,
@@ -2224,7 +2379,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             sinceMs: Date.now(),
             watchdogFired: false,
           };
-          pendingTurnStarts.set(threadId, pendingTurnStart);
+          setPendingTurnStart(threadId, pendingTurnStart);
           markProviderSessionNotIdle(threadId);
           let status: RunTurnResult["status"] = "started";
           try {
@@ -2238,7 +2393,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                   if (pendingTurnStarts.get(threadId) !== pendingTurnStart) {
                     return;
                   }
-                  pendingTurnStarts.delete(threadId);
+                  deletePendingTurnStart(threadId);
                   markHostedProviderSessionIdle(threadId);
                   options.onEvent({
                     type: "system/error",
@@ -2257,7 +2412,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             });
           } catch (error) {
             if (!(error instanceof JsonRpcRequestTimeoutError)) {
-              pendingTurnStarts.delete(threadId);
+              deletePendingTurnStart(threadId);
               markHostedProviderSessionIdle(threadId);
               throw error;
             }
@@ -2296,6 +2451,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       input,
       clientRequestId,
       options: requestedOptions,
+      interrupt,
       contributedEnv,
       instructions,
     }) {
@@ -2344,6 +2500,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           const resolvedContributedEnv =
             contributedEnv ?? currentConfig.contributedEnv;
           const resolvedEnvironment = resolveRuntimeThreadEnvironment({
+            adapter: proc.adapter,
+            mcpServers: currentConfig.mcpServers,
             contributedEnv: resolvedContributedEnv,
             environmentId: currentConfig.environmentId,
             projectId: currentConfig.projectId,
@@ -2366,6 +2524,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             expectedTurnId,
             input,
             clientRequestId,
+            interrupt,
             options: toProviderExecutionContext({
               additionalDirectories,
               additionalWorkspaceWriteRoots,
@@ -2981,14 +3140,13 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     },
 
     async shutdown() {
-      clearInterval(turnStartWatchdogTimer);
+      clearPendingTurnStarts();
       await Promise.all(
         [...stagedThreadRewinds.keys()].map((leaseId) =>
           discardStagedThreadRewind(leaseId),
         ),
       );
       idleProviderSessionSinceMsByThreadId.clear();
-      pendingTurnStarts.clear();
       threadOperationCounts.clear();
       threadGoalState.clear();
       turnState.clear();

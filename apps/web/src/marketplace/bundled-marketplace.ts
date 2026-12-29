@@ -12,6 +12,7 @@ export const UNLISTED_BUNDLED_PLUGINS: ReadonlySet<string> = new Set([
   "environment-git-worktree",
   "environment-personal-workspace",
   "environment-project-checkout",
+  "mcp-gateway",
   "plugin-api-tester",
   "provider-acp",
   "provider-claude-code",
@@ -26,6 +27,7 @@ export const INSTALL_ON_REQUEST_BUNDLED_PLUGINS: ReadonlySet<string> = new Set([
   "github",
   "memory",
   "tailscale",
+  "task-dependencies",
   "tasks",
   "theme-preview",
 ]);

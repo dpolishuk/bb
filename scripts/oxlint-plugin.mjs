@@ -29,7 +29,7 @@ const workspacePackageNames = new Set(
     )
     .filter((manifestPath) => existsSync(manifestPath))
     .map((manifestPath) => JSON.parse(readFileSync(manifestPath, "utf8")).name)
-    .filter((name) => name !== "@get-bb/plugin-sdk"),
+    .filter((name) => !name.startsWith("@get-bb/")),
 );
 
 function isWorkspacePackage(specifier) {
@@ -196,14 +196,15 @@ const forkablePluginImports = {
     function check(node) {
       if (node?.type !== "Literal" || typeof node.value !== "string") return;
       const specifier = node.value;
+      if (/^bb-plugin-[^/]+\/contract$/u.test(specifier)) return;
       if (isWorkspacePackage(specifier)) {
         context.report({
           node,
-          message: `${specifier} is a bb workspace package, which a copy of this plugin cannot install. Forkable plugins import only @get-bb/plugin-sdk, npm packages, their own files, and registry components through @/ (for example @/components/ui/button) (scripts/forkable-plugins.json).`,
+          message: `${specifier} is a bb workspace package, which a copy of this plugin cannot install. Forkable plugins import only @get-bb/plugin, @get-bb/plugin-sdk, @get-bb/plugins, the contract of another plugin (bb-plugin-<id>/contract), npm packages, their own files, and registry components through @/ (for example @/components/ui/button) (scripts/forkable-plugins.json).`,
         });
         return;
       }
-      if (specifier.startsWith("@get-bb/plugin-sdk/internal/")) {
+      if (/^@get-bb\/plugin(?:-sdk)?\/internal\//u.test(specifier)) {
         context.report({
           node,
           message: `${specifier} is an internal SDK module that bb can change in any release. Forkable plugins import only the SDK's public entry points (scripts/forkable-plugins.json).`,
@@ -580,6 +581,51 @@ const noRawResizeObserver = {
   },
 };
 
+const rawActivityAnimationClasses = new Set([
+  "animate-bounce",
+  "animate-indeterminate-progress",
+  "animate-ping",
+  "animate-pulse",
+  "animate-shine",
+  "animate-shine-icon",
+  "animate-spin",
+]);
+const rawActivityAnimationMessage = (token) =>
+  `Animate activity with ActivityMotion or useActivityMotion from @bb/shared-ui/activity-motion (@/components/ui/activity-motion in plugins) instead of "${token}". It runs the motion on the compositor and pauses it off screen and in hidden windows; a raw animation class redraws the page every frame for as long as it is mounted.`;
+
+function rawActivityAnimationToken(text) {
+  for (const token of text.split(/\s+/)) {
+    const utility = token.slice(token.lastIndexOf(":") + 1).replace(/^!/, "");
+    if (
+      rawActivityAnimationClasses.has(utility) ||
+      utility.startsWith("bb-motion-")
+    ) {
+      return token;
+    }
+  }
+  return null;
+}
+
+const noRawActivityAnimation = {
+  create(context) {
+    const check = (node, text) => {
+      if (typeof text !== "string") return;
+      const token = rawActivityAnimationToken(text);
+      if (token !== null) {
+        context.report({ node, message: rawActivityAnimationMessage(token) });
+      }
+    };
+    return {
+      Literal(node) {
+        check(node, node.value);
+      },
+      TemplateElement(node) {
+        check(node, node.value.cooked ?? node.value.raw);
+      },
+    };
+  },
+};
+
 const imeSensitiveKeys = new Set(["Enter", "Escape"]);
 const imeSafeKeyMessage = (key) =>
   `Match ${key} with isNonImeKey(event, "${key}") from @bb/shared-ui/lib/ime-keyboard (@/lib/ime-keyboard in plugins). A raw key check fires on the keystroke that confirms or cancels Chinese, Japanese, or Korean input-method composition; Safari reports that keystroke with isComposing false and keyCode 229.`;
@@ -625,6 +671,38 @@ const imeSafeKeyHandlers = {
   },
 };
 
+const pluginsRoot = `${path.join(repoRoot, "plugins")}${path.sep}`;
+const pluginId = (name) => name.replace(/^(?:bb-plugin-)?(?:bb--)?/u, "");
+const noCopiedContract = {
+  create(context) {
+    const filename = path.resolve(context.filename);
+    if (!filename.startsWith(pluginsRoot) || /\.test\.tsx?$/u.test(filename))
+      return {};
+    const [dir] = filename.slice(pluginsRoot.length).split(path.sep);
+    const own = pluginId(
+      JSON.parse(
+        readFileSync(path.join(pluginsRoot, dir, "package.json"), "utf8"),
+      ).name,
+    );
+    return {
+      CallExpression(node) {
+        const [id] = node.arguments;
+        if (
+          calleeName(node.callee) !== "defineService" ||
+          id?.type !== "Literal" ||
+          typeof id.value !== "string"
+        )
+          return;
+        if (pluginId(id.value.split("/")[0]) !== own)
+          context.report({
+            node: id,
+            message: `"${id.value}" belongs to another plugin. Import its contract from @get-bb/plugins, so there is only one. If it is not there yet, add it in packages/plugins/src.`,
+          });
+      },
+    };
+  },
+};
+
 export const rules = {
   "core-contribution-imports": coreContributionImports,
   "core-plugin-sdk-app-binding": corePluginSdkAppBinding,
@@ -632,8 +710,10 @@ export const rules = {
   "ime-safe-key-handlers": imeSafeKeyHandlers,
   "no-blocking-child-process-call": noBlockingChildProcessCall,
   "no-comments": noComments,
+  "no-copied-contract": noCopiedContract,
   "no-native-title-on-button": noNativeTitleOnButton,
   "no-native-title-with-aria-label": noNativeTitleWithAriaLabel,
+  "no-raw-activity-animation": noRawActivityAnimation,
   "no-raw-child-process": noRawChildProcess,
   "no-raw-resize-observer": noRawResizeObserver,
 };

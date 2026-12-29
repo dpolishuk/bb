@@ -35,9 +35,22 @@ export interface AgentRuntimeContributedEnvEntry {
   value: string | { serverPath: string };
   source:
     | { plugin: string }
-    | { core: "machine-git" | "machine-environment" | "project-environment" };
+    | {
+        core:
+          | "machine-git"
+          | "machine-environment"
+          | "project-environment"
+          | "thread-token";
+      };
   reason: string;
   recordValue: boolean;
+}
+
+export interface AgentRuntimeMcpServer {
+  name: string;
+  url: string | { serverPath: string };
+  headers: Record<string, string>;
+  source: { plugin: string };
 }
 
 export type AgentRuntimeExecutionOptions = RuntimeThreadExecutionOptions;
@@ -66,6 +79,8 @@ export interface AgentRuntimeOptions {
   env?: Record<string, string>;
 
   shellEnv?: AgentRuntimeShellEnvironment;
+
+  localAccessToken?: () => string | null;
 
   threadStorageRootPath?: string;
 
@@ -140,6 +155,7 @@ export interface StartThreadArgs {
   options: AgentRuntimeExecutionOptions;
   instructions?: string;
   dynamicTools?: DynamicTool[];
+  mcpServers?: readonly AgentRuntimeMcpServer[];
   instructionMode?: InstructionMode;
   fork?: {
     sourceProviderThreadId: string;
@@ -167,6 +183,7 @@ interface PrepareThreadRewindArgs {
   options: AgentRuntimeExecutionOptions;
   instructions?: string;
   dynamicTools?: DynamicTool[];
+  mcpServers?: readonly AgentRuntimeMcpServer[];
   instructionMode?: InstructionMode;
 }
 
@@ -193,6 +210,7 @@ export interface ResumeThreadArgs {
   options: AgentRuntimeExecutionOptions;
   instructions?: string;
   dynamicTools?: DynamicTool[];
+  mcpServers?: readonly AgentRuntimeMcpServer[];
   instructionMode?: InstructionMode;
 }
 
@@ -221,6 +239,7 @@ export interface SteerTurnArgs {
   input: PromptInput[];
   clientRequestId: ClientTurnRequestId;
   options: AgentRuntimeExecutionOptions;
+  interrupt: boolean;
   contributedEnv?: readonly AgentRuntimeContributedEnvEntry[];
   instructions?: string;
 }

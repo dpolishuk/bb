@@ -5,6 +5,7 @@ export interface PluginSurface {
   bullets: string[];
   reference?: string[];
   tagline?: string;
+  package?: "@get-bb/plugin";
   apiSymbols: string[];
   firstParty?: string[];
   experimental?: boolean;
@@ -166,7 +167,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Replace the sidebar's thread list with one your plugin renders. With this, a plugin can:",
         bullets: [
           "Group, sort, and draw every row your own way",
-          "Read live threads, sections, projects, and run status",
+          "Read live threads, sections, projects, and run status, with opt-in paging for active threads",
           "Use optimistic SDK writes and bb's actions to move, pin, rename, restore, archive, and split threads",
           "Keep bb's New thread button, search, and footer around it",
         ],
@@ -178,6 +179,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "experimental_useThread",
           "ExperimentalThreadState",
           "ExperimentalThread",
+          "PluginSidebarThreadsState.experimental_page",
           "PluginSidebarThreadsState.experimental_archived",
           "PluginSidebarThreadsState.experimental_hosts",
           "PluginSidebarThreadsState",
@@ -256,7 +258,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         summary:
           "Replace the thread title text in the header of every thread pane. With this, a plugin can:",
         bullets: [
-          "Show a project › workspace breadcrumb when a [header row](thread-header-row) shows the title",
+          "Show a project › branch breadcrumb when a [header row](thread-header-row) shows the title",
           "Put links and buttons in the title while bb keeps the thread menu, header buttons and pane controls",
           "Step aside for bb's rename field while the user renames the thread",
           "Fall back to bb's title on a crash; users pick one title ([exclusive slots](exclusive-slots))",
@@ -274,7 +276,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         summary:
           'Add a button to the header of an open thread: a thread action with placement "header". With this, a plugin can:',
         bullets: [
-          "Show an icon-and-label button after the workspace's Open button while it applies",
+          "Show an icon-and-label button after the thread's Open button while it applies",
           "Fold into the thread menu on phones and in narrow split panes",
           "Load data only for the threads whose header is on screen",
         ],
@@ -411,7 +413,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         bullets: [
           "Let an agent write `::name` to place your component in its message",
           "Show charts, task lists, or previews inline in the conversation",
-          "Open workspace files when someone clicks the embed",
+          "Open the thread's files when someone clicks the embed",
           "Share a name only by the [user's pick](exclusive-slots); it shows as text until then",
         ],
         apiSymbols: [
@@ -442,6 +444,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "ExperimentalCodeFenceRendererRegistration",
           "ExperimentalCodeFenceRendererProps",
           "ExperimentalCodeFenceStatus",
+          "experimental_WideBlock",
+          "ExperimentalWideBlockProps",
         ],
         experimental: true,
       },
@@ -559,6 +563,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         ],
         apiSymbols: [
           "experimental_ThreadInfo",
+          "experimental_ThreadInfoEnvironmentRows",
           "experimental_useThread",
           "experimental_useEnvironment",
           "ExperimentalEnvironmentState",
@@ -570,6 +575,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "ExperimentalThreadInfoRowRegistration",
           "ExperimentalThreadInfoSectionRegistration",
           "ExperimentalThreadInfoProps",
+          "ExperimentalThreadInfoEnvironmentRowsProps",
+          "ExperimentalThreadInfoEnvironmentRowId",
           "experimental_THREAD_INFO_ROW_GROUPS",
           "experimental_THREAD_INFO_SECTION_GROUPS",
           "experimental_InfoSection",
@@ -586,12 +593,13 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
       },
       {
         id: "code-renderers",
-        title: "Code & diff renderers",
+        title: "Code, diff & terminal renderers",
         summary:
-          "Replace bb's code or diff viewer everywhere it appears. With this, a plugin can:",
+          "Replace bb's code viewer, diff viewer or terminal everywhere it appears. With this, a plugin can:",
         bullets: [
           "Restyle file previews, timeline diffs, and plugin pages in one place",
-          "Replace code and diffs independently",
+          "Replace code, diffs and terminals independently",
+          "Draw a terminal and leave its tabs, shell and connection to bb",
           "Hand any render back to bb, which also takes over if the plugin crashes",
         ],
         apiSymbols: [
@@ -599,6 +607,15 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "PluginSourceCodeRendererProps",
           "PluginDiffRendererRegistration",
           "PluginDiffRendererProps",
+          "ExperimentalTerminalRendererRegistration",
+          "ExperimentalTerminalRendererProps",
+          "ExperimentalTerminalSession",
+          "ExperimentalTerminalFile",
+          "ExperimentalTerminalAppearance",
+          "ExperimentalTerminalColor",
+          "ExperimentalTerminalConnectOptions",
+          "ExperimentalTerminalConnection",
+          "ExperimentalTerminalConnectionState",
         ],
         experimental: true,
       },
@@ -633,8 +650,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Open from a [message action](message-actions), the side panel's + button, or plugin code",
         ],
         reference: [
-          "Register tabs with app.slots.experimental_tab({ id, title, icon, tooltip?, layout?, context, availability, useVisible?, component }). context is { kind: 'thread' } or { kind: 'nav-panel', panelId }. Thread tabs and their useVisible receive threadId and environment ({ id } | null, taken from the thread and null only without one) and read anything else about the environment themselves; navigation-page tabs receive subPath. Core Info and the Git plugin's Diff use thread + fixed registrations. tooltip defaults to title; layout is padded (default) or flush.",
-          "availability: 'fixed' creates one pinned, non-closable destination per owner and tab id. availability: 'action' adds a launcher for closable instances; only actions accept run, default params and persisted instance params. Identical params focus the existing instance; different params open siblings. useVisible controls the fixed tab or launcher, never existing action instances. Hooks and components run in plugin scope with crash isolation.",
+          "Register tabs with app.slots.experimental_tab({ id, title, icon, tooltip?, layout?, context, availability, useVisible?, component }). context is { kind: 'thread' }, { kind: 'nav-panel', panelId } or { kind: 'panel' }, an action tab offered in every side panel, whose members receive surface (which panel it is in and the location new work should run). Thread tabs and their useVisible receive threadId and environment ({ id } | null, taken from the thread and null only without one) and read anything else about the environment themselves; navigation-page tabs receive subPath. Core Info and the Git plugin's Diff use thread + fixed registrations. tooltip defaults to title; layout is padded (default) or flush.",
+          "availability: 'fixed' creates one pinned, non-closable destination per owner and tab id. availability: 'action' adds a launcher for closable instances; only actions accept run, default params and persisted instance params. Identical params focus the existing instance; different params open siblings. openTab's key identifies the instance instead of its params, so the same key updates the open tab. usePresentation gives an open instance a live title, status and icon; onClose runs after an instance is closed, and bb puts the tab back when it fails. launcher adds a command's shortcut and a trailing component to the tab's row in the New tab page. useVisible controls the fixed tab or launcher, never existing action instances. Hooks and components run in plugin scope with crash isolation.",
           "Open, toggle and close through the surface's panel controller: experimental_useAppPanel() in components, or ctx.panel in commands, thread actions, message actions, New-thread panel actions and action tabs' run. openTab({ tab: { id, context, availability }, target?, params?, title? }) takes a session-only target for fixed tabs (validated by the tab's experimental_target and read with experimental_useFixedTabTarget, on thread and navigation-page fixed tabs) and persisted params plus a title for action tabs. toggleTab closes the side panel when that tab is showing, otherwise opens it; close() closes the side panel. Unknown, hidden or wrong-context destinations return false. bb's panel toggle, Info and tab-strip controls and the Git plugin's Mod+D command use the same controller.",
           "List every open tab, bb's and other plugins', with experimental_usePanelTabs(): { open, selectedKey, tabs } in the tab strip's order, each { key, title, status, closable, detail } where detail is info, file (with its live file target), browser, terminal, new-tab, plugin (with its tab reference and params) or plugin-details. getTabs() on the panel controller reads the same list once for commands and other non-component code; selectTab(key) and closeTab(key) run the strip's own select and close; experimental_PanelTabIcon draws a tab's icon. The strip, the phone pager and these calls share one list on the thread view, plugin pages, the New thread screen and the Plugins browse page.",
           "experimental_useTabVisible() is true while the tab is selected and the side panel is open, and false while the panel is closed, suppressed or showing another tab. A closed panel keeps its tab mounted, so pause reads that only feed the tab while it is false.",
@@ -648,6 +665,11 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "experimental_useTabVisible",
           "ExperimentalTabRegistration",
           "ExperimentalTabRegistration.tooltip",
+          "ExperimentalTabPresentation",
+          "ExperimentalTabLauncher",
+          "ExperimentalPanelTabProps",
+          "ExperimentalPanelSurface",
+          "ExperimentalPanelLocation",
           "ExperimentalTabReference",
           "ExperimentalTabContext",
           "ExperimentalPanelController",
@@ -679,6 +701,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         bullets: [
           "Open files such as `.csv` or `.excalidraw` in your own view",
           "Use lowercase alphanumeric extension names with single `_` or `-` separators between segments",
+          "Claim files by whole name or `*` pattern, such as `Dockerfile` or `.env.*`",
           "Jump to the linked lines when someone opens a file reference",
           "Hand individual files back to bb's built-in preview",
         ],
@@ -686,6 +709,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "PluginFileOpenerRegistration",
           "PluginFileOpenerProps",
           "PluginFileOpenerSource",
+          "experimental_matchFileName",
         ],
         firstParty: ["Docs", "File Editor", "PDF preview"],
       },
@@ -1187,6 +1211,10 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         title: "Confidence",
         surfaceIds: ["testing"],
       },
+      {
+        title: "New plugin API (preview)",
+        surfaceIds: ["server-entry", "shared-services", "app-entry"],
+      },
     ],
     surfaces: [
       {
@@ -1290,6 +1318,10 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Run jobs on a cron schedule",
           "Set things up once, right after install",
         ],
+        reference: [
+          "bb.onInstall(handler) takes no payload. It runs after a person installs the plugin, not after an update or a reload, and not for bundled plugins.",
+          "bb.background.service(name, { start }) runs start(signal) and starts it again after a failure. bb.background.schedule(name, cron, handler) runs on the server's local time and never overlaps itself. Return promptly when the signal aborts.",
+        ],
         apiSymbols: ["PluginBackground", "BbPluginApi.onInstall"],
         firstParty: [
           "Account Pooler [Experimental]",
@@ -1321,6 +1353,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Publish RPC methods other plugins can discover; run producers while reads are watched",
         ],
         reference: [
+          "RPC accepts Standard Schema v1, including Valibot and Zod 4. For discovery use exportable schemas; bb converts supported synchronous Valibot schemas on the server from SDK 0.6.270.",
           "All live hooks take { contract, method, ... } and infer their types: plain reads add input, keyed reads add keys and optional select, and mutations add optional optimistic",
           "Data retains successful values and shared predictions during refresh errors. Plain reads start undefined; keyed reads expose loaded rows, initially an empty record, through select",
           "isLoading means an enabled read is fetching never-loaded data, including missing requested keys. isFetching includes background attempts; keyed views share their method's activity",
@@ -1339,6 +1372,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "ExperimentalPluginRpcHandlersWithContext",
           "ExperimentalPluginRpcHandlerContext",
           "ExperimentalPluginRpcCaller",
+          "ExperimentalPluginRpcUser",
           "PluginBbSdk.plugins.experimental_discoverRpc",
           "PluginHttp",
           "PluginHttpRouteOptions",
@@ -1448,6 +1482,9 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Hold messages until a condition clears, such as a concurrency limit",
           "Leave people a Send now override",
         ],
+        reference: [
+          'Register bb.experimental_hooks.on("message.dispatch", handler). Return proceed, wait with a reason, or reject with a message. When the reason to wait is gone, call bb.experimental_hooks.recheck("message.dispatch") and core asks again.',
+        ],
         apiSymbols: [
           "PluginHooks",
           "PluginHookSignatures",
@@ -1469,6 +1506,9 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Hold the removal until the copy is written",
           "Bring the thread back later by importing the copy",
         ],
+        reference: [
+          'Register bb.experimental_hooks.on("thread.delete_finalize", handler). Return proceed or wait. bb asks again by itself, so there is nothing to recheck.',
+        ],
         apiSymbols: [
           "PluginHooks",
           "PluginHookSignatures",
@@ -1485,10 +1525,10 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         summary:
           "Provide new places a thread can run, picked like any environment. With this, a plugin can:",
         bullets: [
-          "Create a workspace for each thread, such as a worktree or a cloud checkout",
+          "Create a folder for each thread, such as a worktree or a cloud checkout",
           "Ask for inputs, such as a branch, on the new-thread screen",
           "Stream setup progress, and clean up when the thread is done",
-          "Restore a workspace, or keep ready ones to hand to new threads",
+          "Restore a folder, or keep ready ones to hand to new threads",
         ],
         reference: [
           "Keep prebuilt environments by creating them with bb.sdk.environments.experimental_create({ projectId, hostId, provider: { id }, hold: 'plugin' }). Core runs your create and setup without a thread, and threads cannot join them. Your create also runs for these, with heldBy set to your plugin; for any other environment, list yours with sdk.environments.list({ heldBy: 'plugin:<id>' }), call ctx.adopt(environmentId, resource) on a ready one, and return created with its path and resource. The thread takes the environment as it is, setup and additionalPaths included; returning additionalPaths replaces them. A rejected adopt changes nothing. restore builds a new environment, so return the folders it built (previous.environment.additionalPaths lists the ones it had), or adopt a warm one.",
@@ -1529,7 +1569,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         ],
         firstParty: [
           "Modal Sandbox [Experimental]",
-          "Personal workspace",
+          "Personal folder",
           "Project checkout",
           "Worktree",
         ],
@@ -1596,6 +1636,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         apiSymbols: [
           "PluginServerAccess",
           "PluginServerApi.experimental_tunnelMarker",
+          "PluginServerApi.experimental_tunnelAccounts",
           "ServerAccessProviderDeclaration",
           "ServerAccessRouteKind",
           "ServerAccessGrant",
@@ -1615,7 +1656,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
         bullets: [
           "Watch files, hold a wake lock, or run local commands on that machine",
           "Call the worker from server code over typed RPC",
-          "Stop leftover processes before a workspace is deleted",
+          "Keep files in the plugin's own folder on that machine",
+          "Stop leftover processes before a thread's folder is deleted",
           "Queue git and gh with priority, cancellation, and reserved foreground capacity",
         ],
         apiSymbols: [
@@ -1648,7 +1690,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Concurrency limit",
           "GitHub PR Status",
           "Keep Awake",
-          "Personal workspace",
+          "Personal folder",
           "Pi provider",
           "Project checkout",
           "Worktree",
@@ -1821,7 +1863,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Count on the same rule that bb's own bundled views follow",
         ],
         reference: [
-          "Exclusive slots. The composer, thread list, sidebar navigation, diff renderer, source code renderer and thread header title and thread outline each show one plugin. File openers (per extension), code fence renderers (per language) and message directives (per name) show one plugin per key. Which one wins is a user setting, stored as a synced UI preference whose value is <pluginId>/<registrationId>, __automatic__ or __builtin__: composer.provider, sidebar.threadListProvider, sidebar.navigationProvider, diff.provider, sourceCode.provider, threadHeader.titleProvider, threadRail.outlineProvider, and the maps fileOpener.byExtension, codeFence.byLanguage and messageDirective.byName, where a missing key means Automatic",
+          "Exclusive slots. The composer, thread list, sidebar navigation, terminal, diff renderer, source code renderer and thread header title and thread outline each show one plugin. File openers (per extension or file name), code fence renderers (per language) and message directives (per name) show one plugin per key. Which one wins is a user setting, stored as a synced UI preference whose value is <pluginId>/<registrationId>, __automatic__ or __builtin__: composer.provider, sidebar.threadListProvider, sidebar.navigationProvider, diff.provider, sourceCode.provider, terminal.provider, threadHeader.titleProvider, threadRail.outlineProvider, and the maps fileOpener.byExtension, fileOpener.byFilename, codeFence.byLanguage and messageDirective.byName, where a missing key means Automatic",
           "The user's pick wins while that plugin is installed and enabled. Otherwise Automatic picks the first plugin the user installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in view. bb's own plugins go through the same rule. While plugins are still loading, a surface whose picked plugin has not arrived yet waits for it instead of drawing another one",
           "A message directive claimed by more than one plugin has no automatic winner. It shows a plugin picker in the message, with the directive text, until the user picks",
           "Users change picks in Settings → Appearance (its Markdown section for code blocks and directives), Settings → Files → File openers, or with bb settings ui set <key> <value>. Your plugin may write a pick through sdk.system.uiPreferences.set, for example on install or when the user turns your view on. The user can change it back at any time. Do not overwrite a pick the user made",
@@ -1840,7 +1882,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Create threads attributed to the plugin, send messages, and manage projects and machines",
           "Run plugin updates and provider CLI installs in the background and follow them to the end",
           "Find plugin releases outside the saved version range and change the range to take one",
-          "Retry failed environment cleanup with recover: true after inspecting processes using the workspace",
+          "Retry failed environment cleanup with recover: true after inspecting processes using the folder",
         ],
         reference: [
           "Normalize and resolve host paths with experimental_normalizeHostPath(path) and experimental_resolveHostPath({ rootPath, path }) from @get-bb/plugin-sdk; invalid paths return null",
@@ -2151,7 +2193,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Memory",
           "Modal Sandbox [Experimental]",
           "PDF preview",
-          "Personal workspace",
+          "Personal folder",
           "Pi provider",
           "Project checkout",
           "Provider retry",
@@ -2166,6 +2208,139 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Workflows",
           "Worktree",
         ],
+      },
+      {
+        id: "server-entry",
+        tagline: "Start a plugin and ask for the parts of bb it uses",
+        title: "Server entry",
+        summary:
+          "A plugin on the new API starts with definePlugin. List what it uses in inject, and bb passes each one on ctx. With this, a plugin can:",
+        bullets: [
+          "Read and send to threads, projects, environments, machines and files",
+          "Declare its settings next to the code and read them typed from ctx.settings",
+          "Wait for a plugin it needs, and start again when that plugin is updated",
+          "Clean up by itself: what it registered goes away when it stops",
+          "Run only while an experiment is on",
+        ],
+        reference: [
+          "Import definePlugin from @get-bb/plugin/server and the services from @get-bb/plugin.",
+          "inject: [Threads, Storage] gives ctx.threads and ctx.storage. Pass the thread ID first: ctx.threads.get(id), ctx.threads.send(id, text).",
+          'Listen with ctx.on("threads/idle", handler). The name is the service and its event.',
+          "Return a cleanup from ctx.effect(() => cleanup) for anything you start yourself.",
+          "optional: [Other] starts the plugin without the service; ctx.inject([Other], (child) => { … }) runs a part of it only while the service is there.",
+          'settings: { token: { type: "string", label: "Token", secret: true, required: true } } keeps the plugin from starting until the user fills it in.',
+        ],
+        package: "@get-bb/plugin",
+        apiSymbols: [
+          "definePlugin",
+          "ServerContext",
+          "ServerPlugin",
+          "SettingDescriptor",
+          "SettingValues",
+          "Agents",
+          "Background",
+          "Cli",
+          "Environments",
+          "Files",
+          "Hosts",
+          "Http",
+          "Interactions",
+          "Mentions",
+          "Preferences",
+          "Projects",
+          "Providers",
+          "Server",
+          "Storage",
+          "System",
+          "Terminals",
+          "Threads",
+          "Workspace",
+          "Refusal",
+          "HttpError",
+        ],
+        firstParty: [
+          "Provider retry",
+          "Automations",
+          "Push notifications",
+          "Provider usage",
+          "Git",
+          "Keep Awake",
+        ],
+      },
+      {
+        id: "shared-services",
+        tagline: "Give other plugins an API of your own",
+        title: "Services",
+        summary:
+          "A service is a typed contract that one plugin provides and others use. With this, a plugin can:",
+        bullets: [
+          "Offer calls, live values, events and questions to its own app and to other plugins",
+          "Use another plugin's service by importing its contract",
+          "Provide a contract that another plugin named, so the user can choose between the two",
+          "Run a service on each connected machine",
+        ],
+        reference: [
+          'export const Notes = defineService("notes", { list: state({ output: … }), write: method({ id: …, input: … }), written: event(…), beforeWrite: hook({ input: …, output: … }) }).',
+          "The provider lists it in provides and calls ctx.provide(Notes, { … }). The result has emit and refresh, and serial, parallel, waterfall and listeners to ask a hook.",
+          "A consumer lists it in inject and calls ctx.notes.write(id, input).",
+          "bb plugin services lists every service, who provides it and what you can call. bb plugin call notes list calls one. bb plugin use notes <plugin-id> chooses the provider.",
+          'Pass { on: "host" } for a worker on each machine, and { on: "app" } for UI slots.',
+        ],
+        package: "@get-bb/plugin",
+        apiSymbols: [
+          "defineService",
+          "method",
+          "state",
+          "event",
+          "hook",
+          "slot",
+          "local",
+          "Service",
+          "Client",
+          "Provided",
+          "Implementation",
+          "Live",
+        ],
+        firstParty: ["Tasks", "Git", "Workflows", "Provider retry"],
+      },
+      {
+        id: "app-entry",
+        tagline: "Add UI and read live data in it",
+        title: "App entry",
+        summary:
+          "The app entry adds UI to bb and reads your services in it. With this, a plugin can:",
+        bullets: [
+          "Add pages, panels, settings, commands and thread UI from one ctx",
+          "Follow a value from any service, and draw again when it changes",
+          "Change a value and show the new one before the server answers",
+          "Open slots in its own UI that other plugins add to",
+        ],
+        reference: [
+          "Import definePlugin and the hooks from @get-bb/plugin/app, and components from @get-bb/plugin/ui.",
+          'inject: [Shell], then ctx.shell.navPanel.add({ id: "notes", title: "Notes", icon: "Note", path: "notes", component: NotesPage }).',
+          "In a component: const notes = useObserve(useService(Notes).list()). Every value has a status, data and error. useObserveKeys follows many keys of one state.",
+          'useMutation(notes.write, { optimistic }) shows the change at once. useRefresh reads again on request. useEvent(Notes, "written", handler) listens.',
+          '<Outlet of={Notes} slot="actions" props={{ … }} /> draws what other plugins added to your slot.',
+          'slot({ replaceable: { title: "Card" } }) lets another plugin draw that part. Its component gets Original, and the user picks one in Settings.',
+        ],
+        package: "@get-bb/plugin",
+        apiSymbols: [
+          "definePlugin",
+          "AppContext",
+          "Shell",
+          "ThreadsView",
+          "Composer",
+          "Navigate",
+          "useService",
+          "useObserve",
+          "useObserveKeys",
+          "useMutation",
+          "useEvent",
+          "useRefresh",
+          "Outlet",
+          "SlotProps",
+        ],
+        firstParty: ["Git", "GitHub PR Status", "Keep Awake", "Tasks"],
       },
     ],
   },

@@ -1,4 +1,4 @@
-import { useAtom, type WritableAtom } from "jotai";
+import { useAtom, useAtomValue, type WritableAtom } from "jotai";
 import type { SetStateAction } from "react";
 import {
   diffRendererProviderAtom,
@@ -9,11 +9,16 @@ import { threadRailOutlineProviderAtom } from "@/components/plugin/thread-rail-o
 import { composerRendererProviderAtom } from "@/components/promptbox/composer-provider";
 import { sidebarNavigationProviderAtom } from "@/components/sidebar/sidebarNavigationProvider";
 import { threadListProviderAtom } from "@/components/sidebar/threadListProvider";
+import { terminalRendererProviderAtom } from "@/components/thread/terminal/terminal-renderer";
 import { SettingsSection } from "@bb/shared-ui/settings-section";
-import { fileOpenerPreferenceAtom } from "@/lib/file-opener-preference";
+import {
+  fileOpenerByFilenameAtom,
+  fileOpenerPreferenceAtom,
+} from "@/lib/file-opener-preference";
 import {
   codeFencePicksAtom,
   messageDirectivePicksAtom,
+  pluginPartPickAtom,
   MARKDOWN_SETTINGS_TITLE,
   FILE_OPENERS_TITLE,
 } from "@/lib/plugin-choice-picks";
@@ -26,6 +31,15 @@ import {
   type ExclusiveRule,
 } from "@/lib/plugin-replacement-preference";
 import { getPluginDisplayName } from "@/lib/plugin-logos";
+import {
+  uiServiceChoicesAtom,
+  uiServiceProviderKey,
+  type UiServiceChoice,
+} from "@/lib/plugin-ui-service-choices";
+import {
+  ChoiceDropdownSetting,
+  type ChoiceDropdownOption,
+} from "@bb/shared-ui/settings-choice-dropdown";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
 import {
   ReplacementProviderSetting,
@@ -87,6 +101,7 @@ function groupByKey<Registration extends { pluginId: string; id: string }>(
 export interface PluginChoices {
   slots: readonly SlotChoice[];
   fileOpeners: KeyedChoice;
+  fileOpenerFilenames: KeyedChoice;
   codeFences: KeyedChoice;
   directives: KeyedChoice;
 }
@@ -97,11 +112,48 @@ export function usePluginChoices(): PluginChoices {
   const composers = usePluginSlotKind("composers");
   const diffRenderers = usePluginSlotKind("diffRenderers");
   const sourceCodeRenderers = usePluginSlotKind("sourceCodeRenderers");
+  const terminalRenderers = usePluginSlotKind("terminalRenderers");
   const threadHeaderTitles = usePluginSlotKind("threadHeaderTitles");
   const threadRailOutlines = usePluginSlotKind("threadRailOutlines");
   const fileOpenerSlots = usePluginSlotKind("fileOpeners");
   const codeFenceRenderers = usePluginSlotKind("codeFenceRenderers");
   const messageDirectives = usePluginSlotKind("messageDirectives");
+
+  const appSlots = usePluginSlotKind("appSlots");
+
+  const parts = appSlots.flatMap((part): SlotChoice[] => {
+    if (part.kind !== "outlet" || part.replaceable === undefined) return [];
+    const target = `${part.owner ?? part.pluginId}:${part.id}`;
+    const owner = getPluginDisplayName(part.pluginId);
+    const { title, description } = part.replaceable;
+    return [
+      {
+        kind: "slot",
+        label: `${owner}: ${title}`,
+        description: description ?? `A part of ${owner}.`,
+        claimants: appSlots.flatMap((slot) =>
+          slot.kind === "contribution" && slot.target === target
+            ? [
+                {
+                  pluginId: slot.pluginId,
+                  id: slot.id,
+                  title: slot.title ?? getPluginDisplayName(slot.pluginId),
+                  ...(slot.description !== undefined && {
+                    description: slot.description,
+                  }),
+                },
+              ]
+            : [],
+        ),
+        atom: pluginPartPickAtom(target),
+        rule: REPLACEMENT_RULE,
+        builtIn: {
+          title: `${owner} (original)`,
+          description: `The one that comes with ${owner}.`,
+        },
+      },
+    ];
+  });
 
   const slots: SlotChoice[] = [
     {
@@ -149,6 +201,15 @@ export function usePluginChoices(): PluginChoices {
     },
     {
       kind: "slot",
+      label: "Terminal",
+      description: "The inside of each terminal: its text, colors and search.",
+      claimants: terminalRenderers,
+      atom: terminalRendererProviderAtom,
+      rule: PLUGIN_ONLY_RULE,
+      builtIn: null,
+    },
+    {
+      kind: "slot",
       label: "Composer",
       description:
         "The prompt box in threads, the New thread screen, and message editors.",
@@ -189,6 +250,7 @@ export function usePluginChoices(): PluginChoices {
         description: "A rail of your messages that jumps to each one.",
       },
     },
+    ...parts,
   ];
 
   const fileOpeners: KeyedChoice = {
@@ -203,6 +265,16 @@ export function usePluginChoices(): PluginChoices {
     atom: fileOpenerPreferenceAtom,
     rule: REPLACEMENT_RULE,
     builtIn: { title: "Built-in preview", description: "bb's file preview." },
+  };
+  const fileOpenerFilenames: KeyedChoice = {
+    ...fileOpeners,
+    noun: (keys) => `Files named ${keys.join(", ")}`,
+    claimantsByKey: groupByKey(
+      fileOpenerSlots,
+      (opener) => opener.filenames,
+      (opener) => opener,
+    ),
+    atom: fileOpenerByFilenameAtom,
   };
   const codeFences: KeyedChoice = {
     kind: "keyed",
@@ -247,6 +319,7 @@ export function usePluginChoices(): PluginChoices {
       (slot) => slot.claimants.length + (slot.builtIn === null ? 0 : 1) >= 2,
     ),
     fileOpeners,
+    fileOpenerFilenames,
     codeFences,
     directives,
   };
@@ -258,14 +331,58 @@ export function hasKeyedChoices(choice: KeyedChoice): boolean {
 
 export function PluginSlotChoiceRows() {
   const { slots } = usePluginChoices();
-  return slots.map((choice) => (
-    <SlotChoiceRow key={choice.label} choice={choice} />
-  ));
+  const services = useAtomValue(uiServiceChoicesAtom);
+  return (
+    <>
+      {slots.map((choice) => (
+        <SlotChoiceRow key={choice.label} choice={choice} />
+      ))}
+      {services.map((choice) => (
+        <UiServiceChoiceRow key={choice.service} choice={choice} />
+      ))}
+    </>
+  );
+}
+
+function UiServiceChoiceRow({
+  choice: { service, owner, providers },
+}: {
+  choice: UiServiceChoice;
+}) {
+  const [value, setValue] = useAtom(pluginPartPickAtom(service));
+  const automatic: ChoiceDropdownOption = {
+    key: AUTOMATIC_REPLACEMENT_PROVIDER,
+    title: "Automatic",
+    description: providers.includes(owner)
+      ? `Uses ${getPluginDisplayName(owner)}.`
+      : "Not chosen yet. What needs it waits.",
+  };
+  const options = [
+    automatic,
+    ...providers.map((pluginId) => ({
+      key: uiServiceProviderKey(pluginId, service),
+      title: getPluginDisplayName(pluginId),
+      description: `From the ${pluginId} plugin.`,
+    })),
+  ];
+  const label = `${getPluginDisplayName(owner)}: ${service}`;
+  return (
+    <ChoiceDropdownSetting
+      label={label}
+      description={`Which plugin provides the UI service ${service}.`}
+      triggerAriaLabel={label}
+      options={options}
+      selected={options.find(({ key }) => key === value) ?? automatic}
+      onSelect={setValue}
+    />
+  );
 }
 
 export function FileOpenerChoicesSection() {
-  const { fileOpeners } = usePluginChoices();
-  if (!hasKeyedChoices(fileOpeners)) return null;
+  const { fileOpeners, fileOpenerFilenames } = usePluginChoices();
+  if (!hasKeyedChoices(fileOpeners) && !hasKeyedChoices(fileOpenerFilenames)) {
+    return null;
+  }
   return (
     <SettingsSection
       title={FILE_OPENERS_TITLE}
@@ -273,6 +390,7 @@ export function FileOpenerChoicesSection() {
     >
       <div className="space-y-5">
         <KeyedChoiceRows choice={fileOpeners} />
+        <KeyedChoiceRows choice={fileOpenerFilenames} />
       </div>
     </SettingsSection>
   );

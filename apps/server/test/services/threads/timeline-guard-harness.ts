@@ -10,6 +10,7 @@ import {
   type LoadedTimelineState,
 } from "@bb/client-core";
 import {
+  MAX_INLINE_OUTPUT_CHARS,
   advanceThreadPruning,
   createConnection,
   deleteExpiredRetainedEventOutputs,
@@ -53,10 +54,6 @@ import {
   buildThreadTimelineWithProfile,
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
 } from "../../../src/services/threads/timeline.js";
-import {
-  DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-  shortenTimelineResponseOutputs,
-} from "../../../src/services/threads/timeline-output-shortening.js";
 import { z } from "zod";
 import { validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
 import { buildPluginProviderRegistration } from "../../../src/services/providers/plugin-provider-registration.js";
@@ -149,6 +146,7 @@ type HiddenInput = "agent-only" | "empty" | "mixed";
 export interface EventLogShape {
   abandonedDelegationChance: number;
   abandonedTurnChance: number;
+  agentCallWeight: number;
   backgroundTaskWeight: number;
   commandWeight: number;
   compactionWeight: number;
@@ -171,6 +169,7 @@ export interface EventLogShape {
 export const MIXED_EVENT_LOG: EventLogShape = {
   abandonedDelegationChance: 0,
   abandonedTurnChance: 0,
+  agentCallWeight: 0,
   backgroundTaskWeight: 2,
   commandWeight: 4,
   compactionWeight: 0.5,
@@ -450,13 +449,42 @@ export function createThreadLog(args: CreateThreadLogArgs): ThreadLog {
     return inputs;
   }
 
-  function command(turnId: string): EventInput[] {
-    const id = nextId("command");
+  function outputOf(id: string): string {
     const large = chance(rng, shape.largeOutputChance);
     const line = `${id} output line\n`;
-    const output = large
+    return large
       ? line.repeat(Math.ceil(LARGE_OUTPUT_CHARS / line.length))
       : line.repeat(1 + Math.floor(rng() * 4));
+  }
+
+  function agentCall(turn: OpenTurn): EventInput[] {
+    const id = nextId("agent-call");
+    const item = {
+      type: "toolCall",
+      id,
+      tool: "Agent",
+      arguments: { description: `Ask ${id}` },
+    };
+    const inputs = [
+      event("item/started", turnScope(turn.turnId), {
+        item: { ...item, status: "pending" },
+      }),
+    ];
+    const childIsLate = chance(rng, 0.3);
+    if (!childIsLate) inputs.push(...message(turn.turnId, id));
+    inputs.push(
+      event("item/completed", turnScope(turn.turnId), {
+        item: { ...item, status: "completed", result: outputOf(id) },
+      }),
+    );
+    if (childIsLate) inputs.push(...message(turn.turnId, id));
+    return inputs;
+  }
+
+  function command(turnId: string): EventInput[] {
+    const id = nextId("command");
+    const line = `${id} output line\n`;
+    const output = outputOf(id);
     const item = {
       type: "commandExecution",
       id,
@@ -1057,6 +1085,7 @@ export function createThreadLog(args: CreateThreadLogArgs): ThreadLog {
       [shape.commandWeight, () => command(turn.turnId)],
       [shape.steerWeight, () => steer(turn)],
       [shape.delegationWeight, () => startDelegation(turn)],
+      [shape.agentCallWeight, () => agentCall(turn)],
       [
         openTurns.length > 1 ? 0 : shape.backgroundTaskWeight,
         () => startBackgroundTask(turn),
@@ -1582,7 +1611,7 @@ function buildUncachedTimeline(
       includeClearedContextHistory: settings.keepHistoryAfterContextClear,
       includeDiagnosticOperations: settings.showDiagnosticEvents,
       includeNestedRows: args.surface.includeNestedRows,
-      maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
+      maxInlineOutputChars: MAX_INLINE_OUTPUT_CHARS,
       providerDisplayName: resolveThreadProviderDisplayName(
         deps,
         thread.providerId,
@@ -1595,12 +1624,8 @@ function buildUncachedTimeline(
       maxSeq: getLatestThreadSequence(db, { threadId: args.threadId }),
       page: { kind: "latest", segmentLimit: args.segmentLimit },
     });
-    const shortened = shortenTimelineResponseOutputs(response, {
-      maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-      preview: !args.surface.includeNestedRows,
-    });
     return threadTimelineResponseSchema.parse(
-      JSON.parse(JSON.stringify({ ...shortened, tag: "uncached" })),
+      JSON.parse(JSON.stringify({ ...response, tag: "uncached" })),
     );
   } finally {
     db.$client.close();

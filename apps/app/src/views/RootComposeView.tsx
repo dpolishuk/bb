@@ -1,3 +1,4 @@
+import { useCompactSidebarPages } from "@/hooks/queries/compact-sidebar-pages";
 import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
 import { appendQuoteAndAttachmentsToDraft } from "@get-bb/plugin-sdk/internal/composer-handle";
 import type { ComposerAttachment, NewThreadRequest } from "@get-bb/plugin-sdk";
@@ -37,6 +38,10 @@ import {
   ProviderCliBanner,
   providerCliBlockedReason,
 } from "@/components/promptbox/banner/ProviderCliBanner";
+import { MobileAppUpdateBanner } from "@/components/promptbox/banner/MobileAppUpdateBanner";
+import { getNativeShell } from "@/lib/native-shell";
+import { mobileAppInstall } from "@/lib/native-shell/mobile-app-update";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
   buildProviderCliIssue,
   hasProviderCliAction,
@@ -77,6 +82,7 @@ import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import {
   createPanelActionDestination,
   usePluginNewThreadPanelActions,
+  usePluginTabActions,
 } from "@/components/plugin/PluginPanelActions";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
@@ -88,6 +94,12 @@ import {
   NO_WORKSPACE_TAGS,
   usePanelTabPresenter,
 } from "@/components/secondary-panel/usePanelTabPresenter";
+import { usePluginTabPresentations } from "@/components/plugin/PluginTabPresentations";
+import {
+  usePluginTabs,
+  type PluginActionTabSlot,
+  type PluginTabContext,
+} from "@/components/plugin/PluginTabs";
 import { usePanelBrowser } from "@/components/secondary-panel/usePanelBrowser";
 import {
   NO_PANEL_FILE_WORKTREES,
@@ -197,6 +209,7 @@ type RootComposeSectionTarget =
   | { sectionId: string; kind: "set" };
 
 const THREAD_TAB_CONTEXT = { kind: "thread" } as const;
+const NO_AWAITED_PLUGINS: readonly string[] = [];
 const NO_FIXED_TABS: readonly SecondaryPanelFixedTab[] = [];
 
 export function readRootComposeSectionTargetFromLocationState(
@@ -657,9 +670,11 @@ function RootComposeSurface({
     return () => window.cancelAnimationFrame(handle);
   }, [focusPromptBox, isPointerCoarse, location.key, shouldFocusPrompt]);
 
+  const { data: recentsNavigation, ...recentsPage } =
+    useCompactSidebarPages(sidebarNavigation);
   const mobileRecentThreads = useMemo(
-    () => buildMobileRecentThreads({ sidebarNavigation }),
-    [sidebarNavigation],
+    () => buildMobileRecentThreads({ sidebarNavigation: recentsNavigation }),
+    [recentsNavigation],
   );
   const systemProviders = useProviderDirectory().data;
   const mobileRecentProvidersById = useMemo(() => {
@@ -849,6 +864,37 @@ function RootComposeSurface({
   const rootPanelNewThreadPanelActions = usePluginSlotKind(
     "newThreadPanelActions",
   );
+  const pluginTabContext = useMemo<PluginTabContext>(
+    () => ({
+      kind: "new-thread",
+      projectId: surfaceProjectId,
+      location:
+        rootPanelTerminalTarget?.kind === "host_path"
+          ? {
+              kind: "host",
+              hostId: rootPanelTerminalTarget.hostId,
+              path: rootPanelTerminalTarget.cwd,
+            }
+          : rootPanelTerminalTarget,
+    }),
+    [rootPanelTerminalTarget, surfaceProjectId],
+  );
+  const registeredTabs = usePluginTabs(pluginTabContext, NO_AWAITED_PLUGINS);
+  const visiblePluginTabs = useMemo(
+    () =>
+      registeredTabs.slots.filter(
+        (slot): slot is PluginActionTabSlot => slot.availability === "action",
+      ),
+    [registeredTabs.slots],
+  );
+  const pluginTabSlots = usePluginSlotKind("tabs");
+  const presentedPluginActions = useMemo(
+    () => [
+      ...pluginTabSlots.filter((slot) => slot.context.kind === "panel"),
+      ...rootPanelNewThreadPanelActions,
+    ],
+    [pluginTabSlots, rootPanelNewThreadPanelActions],
+  );
   const {
     browserTabs,
     activateTab,
@@ -857,6 +903,7 @@ function RootComposeSurface({
     openPluginPanel,
     openTab,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
     reopenClosedTab,
     reorderTab,
     selectFileSearchResult,
@@ -872,6 +919,7 @@ function RootComposeSurface({
     projectId: surfaceProjectId,
     storageFiles: rootThreadStorageFiles,
     terminalSessions: loadedTerminalSessions,
+    pluginTabContext,
   });
   const panelBrowser = usePanelBrowser({
     available: isDesktopBrowserAvailable(),
@@ -894,11 +942,17 @@ function RootComposeSurface({
           }),
     [loadedTerminalSessions, orderedSecondaryFileTabs, pendingTerminalIds],
   );
+  const pluginTabPresentations = usePluginTabPresentations(
+    syncedOrderedSecondaryFileTabs,
+    pluginTabContext,
+  );
   const presentPanelTab = usePanelTabPresenter({
     tabs: syncedOrderedSecondaryFileTabs,
     terminalsById,
-    pluginActions: rootPanelNewThreadPanelActions,
+    pluginActions: presentedPluginActions,
+    pluginPresentations: pluginTabPresentations.byTabId,
     workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
   });
   useEffect(() => {
     if (!terminalsListLoaded) {
@@ -969,7 +1023,7 @@ function RootComposeSurface({
   usePluginDetailTabOpener(openPluginDetailTab, isFocusedPane);
   const panelDestinations = useMemo(
     () =>
-      rootPanelNewThreadPanelActions.map((action) =>
+      [...visiblePluginTabs, ...rootPanelNewThreadPanelActions].map((action) =>
         createPanelActionDestination({
           action,
           openPluginPanel: (args) => {
@@ -978,7 +1032,12 @@ function RootComposeSurface({
           },
         }),
       ),
-    [openCompactDrawer, openPluginPanel, rootPanelNewThreadPanelActions],
+    [
+      openCompactDrawer,
+      openPluginPanel,
+      rootPanelNewThreadPanelActions,
+      visiblePluginTabs,
+    ],
   );
   const panel = useAppPanelController({
     activeTabId: isSecondaryPanelOpen ? activeFixedSecondaryTabId : null,
@@ -986,10 +1045,19 @@ function RootComposeSurface({
     destinations: panelDestinations,
   });
   const surfaceHost = useAppNavigationHostRef();
-  const rootPluginPanelActions = usePluginNewThreadPanelActions({
+  const pluginTabActions = usePluginTabActions({
+    hostRef: surfaceHost,
+    context: pluginTabContext,
+    actions: visiblePluginTabs,
+  });
+  const newThreadPanelActionEntries = usePluginNewThreadPanelActions({
     hostRef: surfaceHost,
     projectId: surfaceProjectId,
   });
+  const rootPluginPanelActions = useMemo(
+    () => [...pluginTabActions, ...newThreadPanelActionEntries],
+    [newThreadPanelActionEntries, pluginTabActions],
+  );
   const openAttachment = useCallback(
     (attachment: OpenAttachmentRequest) => {
       openTab({ kind: "attachment-file-preview", ...attachment });
@@ -1227,6 +1295,7 @@ function RootComposeSurface({
         pane={pane}
         primaryHostId={primaryHostId}
         pluginActions={rootPluginPanelActions}
+        pluginTabContext={pluginTabContext}
         projectSources={projectSources}
         projects={projects}
         rootPanelEnvironmentId={rootPanelEnvironmentId}
@@ -1258,6 +1327,7 @@ function RootComposeSurface({
       rootPanelThreadId,
       rootPanelTerminalTarget,
       rootPluginPanelActions,
+      pluginTabContext,
       rootProjectHostId,
       shouldAutoFocusNewTab,
       terminals.autoFocusTerminalId,
@@ -1358,9 +1428,20 @@ function RootComposeSurface({
     },
     [parsedEnvironment, setEnvironmentSelectionValue],
   );
+  const [nativeShellHandshake] = useState(
+    () => getNativeShell()?.handshake ?? null,
+  );
+  const deviceSignInAvailable =
+    useSystemConfig().data?.experiments.serverRoutes === true;
+  const mobileApp = useMemo(
+    () => mobileAppInstall(nativeShellHandshake, deviceSignInAvailable),
+    [nativeShellHandshake, deviceSignInAvailable],
+  );
   const promptBanner = useMemo(() => {
     if (blockingProviderCliStatus === null) {
-      return null;
+      return mobileApp?.updateNeeded === true ? (
+        <MobileAppUpdateBanner install={mobileApp} />
+      ) : null;
     }
     return (
       <ProviderCliBanner
@@ -1384,6 +1465,7 @@ function RootComposeSurface({
     );
   }, [
     blockingProviderCliStatus,
+    mobileApp,
     rootProjectHostId,
     handleRunProviderCliAction,
     queuedJobKeys,
@@ -1465,6 +1547,8 @@ function RootComposeSurface({
                 isOpen={isSecondaryPanelOpen}
                 tabs={panelTabs}
               />
+              {registeredTabs.observers}
+              {pluginTabPresentations.observers}
               <RootComposeSecondaryContent
                 contentClassName={
                   ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS
@@ -1473,6 +1557,7 @@ function RootComposeSurface({
                 compactScrollContent={
                   <RootComposeMobileRecents
                     highlightedThreadId={lastCreatedThreadId}
+                    page={recentsPage}
                     projectNamesById={mobileRecentProjectNamesById}
                     providersById={mobileRecentProvidersById}
                     showCreatingRow={isSubmitting}

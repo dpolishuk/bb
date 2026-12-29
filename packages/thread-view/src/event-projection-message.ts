@@ -1,5 +1,6 @@
 import type {
   BackgroundTaskStatus,
+  BackgroundScriptSnapshot,
   BackgroundTaskUsage,
   ExtensionKind,
   JsonObject,
@@ -12,6 +13,7 @@ import type {
   SystemMessageKind,
   SystemMessageSubject,
   Thread,
+  ThreadEventFileChangeTruncation,
   ThreadEventItemPresentation,
   ThreadEventPlanStep,
   ThreadEventScope,
@@ -103,6 +105,7 @@ export interface EventProjectionUserMessage extends EventProjectionMessageBase {
   messageSeq: number;
   initiator: ThreadTurnInitiator;
   senderThreadId: string | null;
+  senderUserId?: string;
   systemMessageKind: SystemMessageKind;
   systemMessageSubject: SystemMessageSubject | null;
   turnRequest: EventProjectionTurnRequest;
@@ -294,6 +297,7 @@ export interface EventProjectionFileEditChange {
   kind?: string;
   movePath?: string | null;
   diff?: string;
+  truncation?: ThreadEventFileChangeTruncation;
 }
 
 export interface EventProjectionFileEditMessage
@@ -427,6 +431,7 @@ export interface EventProjectionUserQuestionLifecycleMessage extends EventProjec
   >;
   questions: PendingInteractionUserQuestionQuestion[];
   answers: Record<string, PendingInteractionUserAnswer> | null;
+  answeredByUserId?: string;
   statusReason: string | null;
 }
 
@@ -487,6 +492,7 @@ export interface EventProjectionWorkflowMessage
   usage: BackgroundTaskUsage | null;
   summary: string | null;
   error: string | null;
+  script: BackgroundScriptSnapshot | null;
   completedAt: number | null;
 }
 

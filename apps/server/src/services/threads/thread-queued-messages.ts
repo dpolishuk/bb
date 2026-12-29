@@ -39,6 +39,7 @@ interface StoredQueuedThreadMessageRow {
   sendAt: number | null;
   serviceTier: string;
   senderThreadId: string | null;
+  senderUserId: string | null;
   state: QueuedMessageState;
   requestedByInitiator: StartedOnBehalfOfInitiator | null;
   requestedByThreadId: string | null;
@@ -62,7 +63,7 @@ function parseStoredQueuedThreadMessageContent(
     );
   }
 
-  const parsed = z.array(promptInputSchema).min(1).safeParse(content);
+  const parsed = z.array(promptInputSchema).safeParse(content);
   if (!parsed.success) {
     throw new ApiError(
       500,
@@ -195,6 +196,8 @@ export function toThreadQueuedMessage(
     originPluginId: row.originPluginId,
     initiator: author.initiator,
     senderThreadId: author.senderThreadId,
+    senderUserId:
+      author.initiator === "user" ? (row.senderUserId ?? undefined) : undefined,
     threadId: row.threadId,
     content: parseStoredQueuedThreadMessageContent(row),
     model: row.model,

@@ -3,14 +3,15 @@ import { dirname, join } from "node:path";
 import { resolvePiModelSelection, type PiModelRef } from "./model-selection.js";
 import { runSettlementError } from "./run-settlement.js";
 import {
-  experimental_buildBridgeToolCallContent as buildBridgeToolCallContent,
-  experimental_buildProviderCliEnv as buildProviderCliEnv,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  buildBridgeToolCallContent,
+  buildProviderCliEnv,
+} from "@get-bb/plugin/provider-bridge";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   NO_REQUEST_TIMEOUT,
   PiRpcChild,
   PiRpcChildExitedError,
+  PiRpcTimeoutError,
   type PiRpcChildExitInfo,
 } from "./rpc-child.js";
 
@@ -265,6 +266,7 @@ export class PiRpcSession {
   }
 
   async resolveModel(selection: string): Promise<PiModelRef> {
+    await this.channelRequest({ method: "refresh-models" });
     const resolution = resolvePiModelSelection(
       selection,
       await this.availableModels(this.requireChild()),
@@ -424,7 +426,9 @@ export class PiRpcSession {
     const ready = this.ready;
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error("pi extension did not report ready in time"));
+        reject(
+          new PiRpcTimeoutError("pi extension did not report ready in time"),
+        );
       }, timeoutMs);
       timer.unref?.();
       ready.promise.then(
@@ -1156,7 +1160,9 @@ export class PiRpcSession {
       const timer = setTimeout(() => {
         this.channelReplies.delete(id);
         reject(
-          new Error(`pi extension did not answer ${String(request.method)}`),
+          new PiRpcTimeoutError(
+            `pi extension did not answer ${String(request.method)}`,
+          ),
         );
       }, timeoutMs);
       timer.unref?.();

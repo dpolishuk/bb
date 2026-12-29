@@ -26,7 +26,7 @@ import {
   type ProviderErrorInfo,
   type ThreadDelta,
   type ThreadEventTokenUsageBreakdown,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { toCanonicalPiModelId } from "./model-list.js";
 import { piVisibilityMetadata } from "./visibility.js";
 import { runSettlementError } from "./bridge/run-settlement.js";
@@ -1197,7 +1197,6 @@ export function createPiDeltaTranslator(
                 ...parentRefField,
               },
               text: snapshot,
-              noTurnFallback: noTurnFallbackFor(piEvent.data, context),
             },
           ];
         }
@@ -1209,7 +1208,6 @@ export function createPiDeltaTranslator(
               ...parentRefField,
             },
             message: extractPiToolProgressText(piEvent.data),
-            noTurnFallback: noTurnFallbackFor(piEvent.data, context),
           },
         ];
       }

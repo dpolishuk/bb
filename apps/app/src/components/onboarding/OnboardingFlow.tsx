@@ -31,34 +31,33 @@ import {
   useProviderCliInstallRunner,
 } from "@/components/provider-cli/provider-cli-install";
 import { providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
-import { ThreadTerminalView } from "@/components/thread/terminal/ThreadTerminalView";
+import { TerminalHost } from "@/components/thread/terminal/TerminalHost";
 import { appToast } from "@/components/ui/app-toast";
 import { setToasterCompactPlacement } from "@/components/ui/app-toast-runtime";
 import { restartSystemProviderStatesLoad } from "@/hooks/cache-owners/system-cache-effects";
 import { useRefetchAfterFirstLoad } from "./useRefetchAfterFirstLoad";
-import {
-  useHostDiscoveredRepos,
-  useHosts,
-  usePrimaryHost,
-} from "@/hooks/queries/host-queries";
+import { useHosts, usePrimaryHost } from "@/hooks/queries/host-queries";
+import { useHostDiscoveredRepos } from "@/hooks/queries/host-browse-queries";
 import {
   pluginCatalogSearchQueryOptions,
   usePluginCatalogSearch,
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { terminalOutputTailQueryKey } from "@/hooks/queries/query-keys";
 import {
   hostProviderCliStatusQueryOptions,
   useHostProviderCliStatus,
   useSystemConfig,
-  recheckHostProviderStates,
-  useHostProviderStatesAsTheyLoad,
-  useSystemProviderCatalog,
   useSystemProviderStates,
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
+import {
+  recheckHostProviderStates,
+  useHostProviderStatesAsTheyLoad,
+} from "@/hooks/queries/host-provider-state-queries";
+import { useSystemProviderCatalog } from "@/hooks/queries/system-settings-queries";
 import {
   useCloseTerminal,
   useCreateTerminal,
@@ -106,7 +105,6 @@ import {
   failedAgentProviderIds,
   resolveAgentRows,
   hasReadyAgent,
-  operationFailureReason,
   projectsPrimaryAction,
   resolveAgentSetupState,
   setupGuidePlanHealth,
@@ -120,6 +118,7 @@ import {
   type TerminalConnectFlow,
   type StepOutcome,
 } from "./onboarding-model";
+import { operationFailureReason } from "./operation-failure-reason";
 import {
   recordTelemetryEvent,
   type OnboardingEntry,
@@ -299,7 +298,7 @@ function AgentSignInContainer({
   };
 
   const terminal = (
-    <ThreadTerminalView autoFocus={false} isPanelOpen session={session} />
+    <TerminalHost autoFocus={false} isPanelOpen session={session} />
   );
   return (
     <AgentSignInPanel
@@ -604,7 +603,7 @@ function AgentStepContainer({
           const signingIn = signIn !== null || starting;
           const installFailure = installRunner.failuresByJobKey.get(jobKey);
           const connectFlow = terminalConnectFlow(health.providerId);
-          const parsed = health.internal_DO_NOT_USE_guidedSignIn;
+          const parsed = health.guidedSignIn === true;
           const view = signIns.views.get(health.providerId) ?? null;
           const instructionReady = view !== null && view.started;
           return {
@@ -1019,10 +1018,10 @@ function PluginsStepContainer({
     loaded: catalogQuery.data !== undefined,
     timedOut: false,
   });
-  const listQuery = usePluginList({ enabled: true });
+  const listQuery = usePluginShellSummary();
   const { refetch: refetchCatalog } = catalogQuery;
 
-  const installedPlugins = listQuery.data?.plugins;
+  const installedPlugins = listQuery.data;
   const installedCount = installedPlugins?.length ?? 0;
   useEffect(() => {
     void refetchCatalog();

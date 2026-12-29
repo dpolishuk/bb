@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { threadScope, turnScope, type PromptInput } from "@bb/domain";
+import { threadScope, turnScope } from "@bb/domain";
 import type { DbConnection } from "../../src/connection.js";
 import {
   getLatestModelFallbackRowSinceTurnRequest,
@@ -16,12 +16,6 @@ import {
   upsertProjectExecutionDefaults,
 } from "../../src/data/project-execution-defaults.js";
 import { createProject } from "../../src/data/projects.js";
-import {
-  createPromptHistoryEntry,
-  listPromptHistoryPage,
-  listStoredProjectPromptHistoryRows,
-  listStoredThreadPromptHistoryRows,
-} from "../../src/data/prompt-history.js";
 import { upsertHost } from "../../src/data/hosts.js";
 import {
   countNonDeletedAssignedChildThreads,
@@ -37,14 +31,10 @@ import {
 import { noopNotifier } from "../../src/notifier.js";
 import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 interface Subject {
   projectId: string;
   threadId: string;
-  promptHistoryBefore: {
-    createdAt: number;
-    id: string;
-    requestSequence: number;
-  };
   childIds: string[];
   hiddenSourceIds: string[];
   dependentIds: string[];
@@ -66,9 +56,6 @@ const eventFixture = [
   { type: "turn/completed", scope: turnScope("turn-read") },
 ] satisfies Pick<InsertEventInput, "type" | "scope">[];
 
-const promptInput: PromptInput[] = [
-  { type: "text", text: "cached read", mentions: [] },
-];
 
 const cases: {
   name: string;
@@ -221,36 +208,6 @@ const cases: {
     empty: () => null,
   },
   {
-    name: "thread prompt history",
-    read: (db, { threadId }) =>
-      listStoredThreadPromptHistoryRows(db, { limit: 10, threadId }).length,
-    full: () => 1,
-    empty: () => 0,
-  },
-  {
-    name: "project prompt history",
-    read: (db, { projectId }) =>
-      listStoredProjectPromptHistoryRows(db, { limit: 10, projectId }).length,
-    full: () => 1,
-    empty: () => 0,
-  },
-  {
-    name: "prompt history first page",
-    read: (db) => listPromptHistoryPage(db, { before: null, limit: 10 }).length,
-    full: () => 2,
-    empty: () => 2,
-  },
-  {
-    name: "prompt history next page",
-    read: (db, { promptHistoryBefore }) =>
-      listPromptHistoryPage(db, {
-        before: promptHistoryBefore,
-        limit: 10,
-      }).length,
-    full: () => 1,
-    empty: () => 0,
-  },
-  {
     name: "project thread count",
     read: (db, { projectId }) => countThreads(db, { projectId }).total,
     full: ({ projectThreadIds }) => projectThreadIds.length,
@@ -319,6 +276,7 @@ function seedWorld() {
   const emptyProject = makeProject("empty");
   const makeThread = (projectId: string, extra: Partial<CreateThreadInput>) =>
     createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId,
       providerId: "codex",
       status: "idle",
@@ -360,28 +318,11 @@ function seedWorld() {
     permissionMode: "auto",
     serviceTier: "default",
   });
-  createPromptHistoryEntry(db, {
-    createdAt: 50,
-    input: promptInput,
-    projectId: fullProject.id,
-    requestSequence: 1,
-    scope: "thread",
-    threadId: parent.id,
-  });
-  createPromptHistoryEntry(db, {
-    createdAt: 100,
-    input: promptInput,
-    projectId: fullProject.id,
-    requestSequence: 2,
-    scope: "project",
-    threadId: parent.id,
-  });
 
   const childIds = children.map((child) => child.id);
   const full: Subject = {
     projectId: fullProject.id,
     threadId: parent.id,
-    promptHistoryBefore: { createdAt: 100, id: "", requestSequence: 2 },
     childIds,
     hiddenSourceIds: [hiddenSource.id],
     dependentIds: [dependent.id],
@@ -391,7 +332,6 @@ function seedWorld() {
   const empty: Subject = {
     projectId: emptyProject.id,
     threadId: lonely.id,
-    promptHistoryBefore: { createdAt: 0, id: "", requestSequence: 0 },
     childIds: [],
     hiddenSourceIds: [],
     dependentIds: [],

@@ -11,6 +11,7 @@ import {
   typedRoutes,
   type PublicApiSchema,
 } from "@bb/server-contract";
+import type { ExperimentalPluginRpcUser } from "@get-bb/plugin-sdk";
 import type { Hono } from "hono";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
@@ -18,6 +19,12 @@ import {
 } from "@bb/host-daemon-contract";
 import type { HostProviderCliInstallJob } from "@bb/server-contract";
 import type { AppDeps } from "../types.js";
+import {
+  forbiddenError,
+  getCaller,
+  viewDeps,
+  type Caller,
+} from "../services/access/access-check.js";
 import {
   getProviderInstallations,
   invalidateProviderInstallationStatus,
@@ -28,6 +35,7 @@ import { resolveBridgeLaunchForProviderId } from "../services/system/provider-br
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { COMMAND_TIMEOUT_MS } from "../constants.js";
 import { ApiError } from "../errors.js";
+import { getRequestUser } from "../request-context.js";
 import { errorMessage } from "../services/lib/error-log-fields.js";
 import {
   operationComplete,
@@ -69,7 +77,10 @@ import {
   sweepProviderMachine,
 } from "../services/machines/provider-orchestration.js";
 import { getMachineEnrollmentService } from "../services/machines/machine-services.js";
-import { manualHostCommand } from "../services/machines/manual-provider.js";
+import {
+  MANUAL_PROVIDER_ID,
+  manualHostCommand,
+} from "../services/machines/manual-provider.js";
 import { prepareReconnect } from "../services/machines/reconnect.js";
 import { emitPluginHostDeleted } from "../services/plugins/plugin-thread-events.js";
 import { resolveHostProviderEnv } from "../services/plugins/plugin-agent-contributions.js";
@@ -104,6 +115,22 @@ function assertHostManagementAllowed(context: RequestAccessReader): void {
   }
 }
 
+/** People bring machines they have. New ones cost the owner money. */
+function requireOwnMachine(
+  caller: Caller,
+  request: { machineProviderId: string; ownerThreadId?: string },
+): void {
+  if (caller.principal.kind !== "person")
+    throw forbiddenError(caller, "a person, not an agent");
+  if (!caller.reach.works())
+    throw forbiddenError(caller, "the Editor role on this bb or a project");
+  if (
+    request.machineProviderId !== MANUAL_PROVIDER_ID ||
+    request.ownerThreadId !== undefined
+  )
+    throw forbiddenError(caller, "the owner of this bb");
+}
+
 function assertNotServerMachine(deps: AppDeps, hostId: string): void {
   if (isServerMachineHost(deps, hostId)) {
     throw new ApiError(
@@ -117,6 +144,7 @@ function assertNotServerMachine(deps: AppDeps, hostId: string): void {
 async function revokeConnectMachineCredential(
   deps: AppDeps,
   plugins: PluginService,
+  user: ExperimentalPluginRpcUser,
   machineId: string,
 ): Promise<string | null> {
   try {
@@ -134,6 +162,7 @@ async function revokeConnectMachineCredential(
       handler.value,
       { machineId },
       { kind: "client" },
+      user,
       null,
     );
     if (!result.ok) throw new Error(result.error.message);
@@ -160,7 +189,16 @@ export function registerHostRoutes(
 
   post(routes.create, async (context, payload) => {
     assertHostManagementAllowed(context);
-    return context.json(await submitMachine(deps, payload), 201);
+    const caller = getCaller(context);
+    if (caller.limited) requireOwnMachine(caller, payload);
+    return context.json(
+      await submitMachine(
+        deps,
+        payload,
+        caller.limited ? caller.principal.userId : null,
+      ),
+      201,
+    );
   });
 
   post(routes.createJoinCode, async (context) => {
@@ -180,7 +218,7 @@ export function registerHostRoutes(
 
   get(routes.list, (context, query) =>
     context.json(
-      listPublicHostsWithStatus(deps, {
+      listPublicHostsWithStatus(viewDeps(context, deps), {
         includeCreating: query.includeCreating === "true",
         ownerThreadId: query.ownerThreadId,
         type: query.type,
@@ -365,6 +403,7 @@ export function registerHostRoutes(
         : await revokeConnectMachineCredential(
             deps,
             plugins,
+            { id: getRequestUser(context) },
             host.connectMachineId,
           );
     return context.json({

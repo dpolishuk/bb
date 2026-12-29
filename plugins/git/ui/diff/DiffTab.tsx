@@ -1,15 +1,16 @@
+import { useGitNavigation } from "../navigation.js";
+import { Outlet } from "@get-bb/plugin/app";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  experimental_useFixedTabTarget as useFixedTabTarget,
-  experimental_useTabVisible as useTabVisible,
-  useBbNavigate,
-  type ExperimentalThreadTabProps,
-} from "@get-bb/plugin-sdk/app";
+  useFixedTabTarget,
+  useTabVisible,
+  type ThreadTabProps,
+} from "@get-bb/plugin/ui";
 import { Button } from "@bb/shared-ui/button";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { useMeasuredValue } from "@bb/shared-ui/hooks/use-measured-value";
 import type { DiffPresentation } from "@bb/shared-ui/git-diff/renderers";
-import type { DiffFileEntry } from "../../contract.js";
+import { GitDiff, type DiffFileEntry } from "../../contract.js";
 import { resolveGitFileTarget } from "../file-target.js";
 import { GIT_DIFF_TAB_REFERENCE } from "../diff-tab-target.js";
 import { useMergeBase } from "../merge-base.js";
@@ -21,6 +22,7 @@ import {
 import {
   DEFAULT_DIFF_FILE_FILTERS,
   diffExtensionCounts,
+  diffFileExtension,
   filterDiffFiles,
   type DiffFileFilters,
 } from "./diff-file-filters.js";
@@ -37,6 +39,7 @@ import {
   ALL_GIT_DIFF_SELECTION,
   UNCOMMITTED_GIT_DIFF_SELECTION,
   buildGitDiffIdentity,
+  buildGitDiffSelectionOptions,
 } from "./gitDiffPanelHelpers.js";
 import { GitDiffToolbar } from "./GitDiffToolbar.js";
 import {
@@ -73,7 +76,7 @@ function readBorderBoxWidth(element: HTMLElement): number {
 
 const diffFiltersByEnvironment = new Map<string, DiffFileFilters>();
 
-export function DiffTab({ threadId, environment }: ExperimentalThreadTabProps) {
+export function DiffTab({ threadId, environment }: ThreadTabProps) {
   if (environment === null) {
     return <WorktreesDiffTab key={threadId} threadId={threadId} />;
   }
@@ -127,7 +130,11 @@ function WorktreesDiff({
     (environmentId: string) => pickWorktree(threadId, environmentId),
     [threadId],
   );
-  if (shown === null) return loading ? <GitDiffLoadingSkeleton /> : null;
+  if (shown === null) {
+    return loading ? (
+      <DiffTabLoading filters={DEFAULT_DIFF_FILE_FILTERS} />
+    ) : null;
+  }
   return (
     <DiffToolbarLeadingProvider
       value={
@@ -187,17 +194,8 @@ function EnvironmentDiffTabGate({
   const status = useGitStatus(environmentId);
   const notApplicable = status.result?.outcome === "not_applicable";
   const repoCount = useGitRepoCount(environmentId, notApplicable);
-  const [gitDiffFilters, setGitDiffFilters] = useState(
-    () =>
-      diffFiltersByEnvironment.get(environmentId) ?? DEFAULT_DIFF_FILE_FILTERS,
-  );
-  const changeGitDiffFilters = useCallback(
-    (filters: DiffFileFilters) => {
-      diffFiltersByEnvironment.set(environmentId, filters);
-      setGitDiffFilters(filters);
-    },
-    [environmentId],
-  );
+  const savedFilters =
+    diffFiltersByEnvironment.get(environmentId) ?? DEFAULT_DIFF_FILE_FILTERS;
   if (
     status.workspace !== undefined ||
     (notApplicable && (repoCount ?? 0) > 0)
@@ -206,19 +204,13 @@ function EnvironmentDiffTabGate({
       <EnvironmentDiffTab
         environmentId={environmentId}
         reposOnly={status.workspace === undefined}
-        gitDiffFilters={gitDiffFilters}
-        onGitDiffFiltersChange={changeGitDiffFilters}
+        initialFilters={savedFilters}
       />
     );
   }
   if (notApplicable) {
     if (repoCount === undefined) {
-      return (
-        <>
-          <DiffToolbarLeadingRow />
-          <GitDiffLoadingSkeleton />
-        </>
-      );
+      return <DiffTabLoading filters={savedFilters} />;
     }
     return !worktree ? null : (
       <>
@@ -233,12 +225,7 @@ function EnvironmentDiffTabGate({
     status.errorMessage ??
     (status.failure === undefined ? null : status.failure.message);
   if (message === null) {
-    return (
-      <>
-        <DiffToolbarLeadingRow />
-        <GitDiffLoadingSkeleton />
-      </>
-    );
+    return <DiffTabLoading filters={savedFilters} />;
   }
   return (
     <>
@@ -260,16 +247,67 @@ function EnvironmentDiffTabGate({
   );
 }
 
+const LOADING_SELECT_OPTIONS = buildGitDiffSelectionOptions([], {
+  hasUncommittedChanges: false,
+});
+const LOADING_DIFF_STATS = summarizeDiffFileEntries(EMPTY_DIFF_FILES);
+const NO_EXTENSION_COUNTS: readonly (readonly [string, number])[] = [];
+function ignoreLoadingInput(): void {}
+
+function DiffTabLoading({ filters }: { filters: DiffFileFilters }) {
+  const rootRef = useRef<HTMLDivElement>(null!);
+  const width = useMeasuredValue<HTMLDivElement, number | undefined>(
+    rootRef,
+    readBorderBoxWidth,
+    undefined,
+  );
+  const { gitDiffDisplayMode } = useResponsiveGitDiffPanelDisplay(width);
+  const [lineOverflowMode] = useGitDiffLineOverflowModePreference();
+  const [ignoreWhitespace] = useGitDiffIgnoreWhitespacePreference();
+  return (
+    <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className={DIFF_TOOLBAR_CHROME_CLASS} inert>
+        <GitDiffToolbar
+          selectionValue={ALL_GIT_DIFF_SELECTION}
+          selectionOptions={LOADING_SELECT_OPTIONS}
+          onSelectionChange={ignoreLoadingInput}
+          isSelectorDisabled
+          stats={LOADING_DIFF_STATS}
+          isStatsLoading
+          totalFilesCount={0}
+          isTruncated={false}
+          fileFilter={null}
+          filters={filters}
+          onFiltersChange={ignoreLoadingInput}
+          extensionCounts={NO_EXTENSION_COUNTS}
+          onFileFilterChange={ignoreLoadingInput}
+          areAllFilesCollapsed={false}
+          isCollapseAllDisabled
+          collapseAllDisabledReason={null}
+          onToggleAllCollapsed={ignoreLoadingInput}
+          displayMode={gitDiffDisplayMode}
+          onDisplayModeChange={ignoreLoadingInput}
+          lineOverflowMode={lineOverflowMode}
+          onLineOverflowModeChange={ignoreLoadingInput}
+          ignoreWhitespace={ignoreWhitespace}
+          onIgnoreWhitespaceChange={ignoreLoadingInput}
+        />
+      </div>
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <GitDiffLoadingSkeleton />
+      </div>
+    </div>
+  );
+}
+
 function EnvironmentDiffTab({
   environmentId,
   reposOnly,
-  gitDiffFilters,
-  onGitDiffFiltersChange: setGitDiffFilters,
+  initialFilters,
 }: {
   environmentId: string;
   reposOnly: boolean;
-  gitDiffFilters: DiffFileFilters;
-  onGitDiffFiltersChange: (filters: DiffFileFilters) => void;
+  initialFilters: DiffFileFilters;
 }) {
   const rootRef = useRef<HTMLDivElement>(null!);
   const width = useMeasuredValue<HTMLDivElement, number | undefined>(
@@ -279,7 +317,7 @@ function EnvironmentDiffTab({
   );
   const { gitDiffDisplayMode, handleGitDiffDisplayModeChange } =
     useResponsiveGitDiffPanelDisplay(width);
-  const navigate = useBbNavigate();
+  const navigate = useGitNavigation();
   const status = useGitStatus(environmentId);
   const isLive = useTabVisible();
   const environment = useEnvironmentDetails(environmentId);
@@ -345,7 +383,7 @@ function EnvironmentDiffTab({
   );
   const openFileInEditor = useCallback(
     (path: string) => {
-      navigate.experimental_openFileExternally({
+      navigate.openFileExternally({
         target: resolveFileTarget(path),
         location: null,
       });
@@ -354,7 +392,7 @@ function EnvironmentDiffTab({
   );
   const openFilePreview = useCallback(
     (path: string) => {
-      navigate.experimental_openFilePreview({
+      navigate.openFilePreview({
         target: resolveFileTarget(path),
         location: null,
       });
@@ -423,6 +461,33 @@ function EnvironmentDiffTab({
     paths: diffPaths,
     enabled: isLive,
   });
+  const [visitFilters, setVisitFilters] = useState(initialFilters);
+  const scrollPath =
+    reposOnly || gitDiffSelectValue === ALL_GIT_DIFF_SELECTION
+      ? pendingScrollPath
+      : null;
+  const gitDiffFilters = useMemo(() => {
+    if (!scrollPath || filesQuery.isPlaceholder) return visitFilters;
+    const file = diffFiles.find((entry) => entry.path === scrollPath);
+    if (!file) return visitFilters;
+    const { selectedExtensions, showDeleted, showViewed } = visitFilters;
+    const extension = diffFileExtension(file.path);
+    return {
+      selectedExtensions:
+        selectedExtensions.length > 0 && !selectedExtensions.includes(extension)
+          ? [...selectedExtensions, extension]
+          : selectedExtensions,
+      showDeleted: showDeleted || file.changeKind === "deleted",
+      showViewed:
+        showViewed || viewedRevisionByPath.get(file.path) === file.revision,
+    };
+  }, [
+    scrollPath,
+    filesQuery.isPlaceholder,
+    diffFiles,
+    visitFilters,
+    viewedRevisionByPath,
+  ]);
   const extensionCounts = useMemo(
     () => diffExtensionCounts(diffFiles),
     [diffFiles],
@@ -462,6 +527,11 @@ function EnvironmentDiffTab({
     <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className={DIFF_TOOLBAR_CHROME_CLASS}>
         <GitDiffToolbar
+          actions={
+            isLive ? (
+              <Outlet of={GitDiff} slot="actions" props={{ environmentId }} />
+            ) : null
+          }
           selectionValue={gitDiffSelectValue}
           selectionOptions={gitDiffSelectOptions}
           onSelectionChange={onGitDiffSelectionChange}
@@ -472,9 +542,19 @@ function EnvironmentDiffTab({
           isTruncated={isGitDiffTruncated}
           fileFilter={gitDiffFileFilter}
           filters={gitDiffFilters}
-          onFiltersChange={setGitDiffFilters}
+          onFiltersChange={(update) => {
+            if (pendingScrollPath) clearPendingIntent();
+            const saved =
+              diffFiltersByEnvironment.get(environmentId) ??
+              DEFAULT_DIFF_FILE_FILTERS;
+            diffFiltersByEnvironment.set(environmentId, update(saved));
+            setVisitFilters(update(gitDiffFilters));
+          }}
           extensionCounts={extensionCounts}
-          onFileFilterChange={setGitDiffFileFilter}
+          onFileFilterChange={(query) => {
+            if (pendingScrollPath) clearPendingIntent();
+            setGitDiffFileFilter(query);
+          }}
           areAllFilesCollapsed={areAllCollapsed}
           isCollapseAllDisabled={!hasFiles || isDiffFilesLoading}
           collapseAllDisabledReason={
@@ -511,12 +591,15 @@ function EnvironmentDiffTab({
           isLive={isLive}
           fileFilter={gitDiffFileFilter ?? ""}
           filters={gitDiffFilters}
-          onClearPendingGitDiffIntent={clearPendingIntent}
+          onClearPendingGitDiffIntent={() => {
+            setVisitFilters(gitDiffFilters);
+            clearPendingIntent();
+          }}
           onOpenFileInEditor={
             workspacePath === null ? undefined : openFileInEditor
           }
           onOpenFilePreview={openFilePreview}
-          pendingGitDiffScrollPath={pendingScrollPath}
+          pendingGitDiffScrollPath={scrollPath}
           workspaceRootPath={workspacePath}
           resolveFileTarget={resolveFileTarget}
         />

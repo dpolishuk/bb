@@ -1,4 +1,4 @@
-import type { ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
+import type { LiveFileTarget } from "@get-bb/plugin/ui";
 import { type ReactNode, useEffect } from "react";
 import type { DiffPresentation } from "@bb/shared-ui/git-diff/renderers";
 import { Skeleton } from "@bb/shared-ui/skeleton";
@@ -10,9 +10,7 @@ import type { DiffFileFilters } from "./diff-file-filters.js";
 import { DiffFilesPanel } from "./DiffFilesPanel.js";
 import { clearDiffFileCardStates } from "./diffFilesStore.js";
 import { PANEL_SCROLL_SLOT_CLASS } from "./panel-chrome.js";
-import {
-  useDiffFileContentsRequester,
-} from "./useDiffFileContentsRequester.js";
+import { useDiffFileContentsRequester } from "./useDiffFileContentsRequester.js";
 
 const GIT_DIFF_SKELETON_FILE_COUNT = 3;
 
@@ -52,7 +50,7 @@ function GitDiffUnavailableNotice({ message }: { message: string }) {
   return (
     <GitDiffMessageSlot>
       <div className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground">
-        <p className="font-medium text-foreground">Workspace unavailable</p>
+        <p className="font-medium text-foreground">Environment unavailable</p>
         <p className="mt-1 leading-5">{message}</p>
       </div>
     </GitDiffMessageSlot>
@@ -72,7 +70,9 @@ function GitDiffNotApplicableNotice({ message }: { message: string }) {
 export function GitDiffEmptyNotice() {
   return (
     <GitDiffMessageSlot>
-      <EmptyStatePanel className="rounded-lg">No diff to display.</EmptyStatePanel>
+      <EmptyStatePanel className="rounded-lg">
+        No diff to display.
+      </EmptyStatePanel>
     </GitDiffMessageSlot>
   );
 }
@@ -97,7 +97,7 @@ interface GitDiffTabContentProps {
   onOpenFilePreview?: (path: string) => void;
   pendingGitDiffScrollPath?: string | null;
   workspaceRootPath?: string | null;
-  resolveFileTarget: (path: string) => ExperimentalLiveFileTarget;
+  resolveFileTarget: (path: string) => LiveFileTarget;
 }
 
 export function GitDiffTabContent({
@@ -187,6 +187,7 @@ export function GitDiffTabContent({
         </div>
       ) : null}
       <DiffFilesPanel
+        key={diffIdentity}
         environmentId={environmentId}
         target={target}
         diffIdentity={diffIdentity}

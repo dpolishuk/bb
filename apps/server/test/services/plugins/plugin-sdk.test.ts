@@ -1,5 +1,15 @@
+import { createDeferredPromise } from "@bb/test-helpers";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  writeFile,
+  symlink,
+} from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,11 +21,12 @@ import {
   setExperiments,
   setRequireSignIn,
   type DbConnection,
+  getOwnerUserId,
 } from "@bb/db";
 import { createMigratedConnection } from "@bb/db/testing";
-import { PERSONAL_PROJECT_ID } from "@bb/domain";
+import { PERSONAL_PROJECT_ID, type JsonValue } from "@bb/domain";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginServiceDeps,
@@ -34,8 +45,12 @@ import {
   waitForQueuedCommand,
 } from "../../helpers/commands.js";
 import { PluginHostArtifactRegistry } from "../../../src/services/plugins/plugin-host-artifact-registry.js";
+import { NotificationHub } from "../../../src/ws/hub.js";
+import { createMockHubSocket } from "../../helpers/mock-hub-socket.js";
 import { startTestServer, testLogger } from "../../helpers/test-app.js";
 import { installDefaultEnvironmentProviders } from "../../helpers/environment-provider.js";
+import type * as core from "@get-bb/plugin";
+import type { Client } from "@get-bb/plugin";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
@@ -44,13 +59,21 @@ const logger = testLogger as unknown as Logger;
 
 async function writePlugin(
   dir: string,
-  options: { name: string; serverSource: string; hostSource?: string },
+  options: {
+    name: string;
+    serverSource: string;
+    hostSource?: string;
+    sdkVersion?: string;
+  },
 ): Promise<string> {
   const rootDir = join(dir, options.name);
   await mkdir(rootDir, { recursive: true });
   await writeFile(
     join(rootDir, "package.json"),
     JSON.stringify({
+      ...(options.sdkVersion
+        ? { engines: { bbPluginSdk: options.sdkVersion } }
+        : {}),
       name: options.name,
       version: "0.1.0",
       bb: {
@@ -114,6 +137,13 @@ describe("plugin bb.sdk bind gate", () => {
   let service: PluginService;
   let pluginHostArtifacts: PluginHostArtifactRegistry;
   let appUrl: string | null;
+  const notifyPluginSignal = vi.fn(() => 0);
+  const requestQueueDrain = vi.fn<() => void>();
+  const notifyPluginChanged =
+    vi.fn<PluginServiceDeps["hub"]["notifyPluginChanged"]>();
+  const onWatchedTargets = vi.fn<PluginServiceDeps["hub"]["onWatchedTargets"]>(
+    () => () => {},
+  );
   const sharedPorts = {
     declareSharedPorts: vi.fn(),
     validateSharedPortDeclaration: vi.fn(
@@ -174,6 +204,10 @@ describe("plugin bb.sdk bind gate", () => {
   beforeEach(async () => {
     db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-sdk-test-"));
+    notifyPluginSignal.mockClear();
+    notifyPluginChanged.mockClear();
+    requestQueueDrain.mockClear();
+    onWatchedTargets.mockClear();
     sharedPorts.declareSharedPorts.mockClear();
     sharedPorts.validateSharedPortDeclaration.mockClear();
     sharedPorts.replaceDeclarationsForOwner.mockClear();
@@ -184,17 +218,18 @@ describe("plugin bb.sdk bind gate", () => {
     appUrl = "https://bb.example.test";
     pluginHostArtifacts = new PluginHostArtifactRegistry();
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       pluginHostArtifacts,
+      requestQueueDrain,
       sharedPorts,
       ensureSharedPortTunnel,
       hub: {
         getDaemonSessionIdForHost: () => null,
-        notifyPluginChanged: () => {},
-        onWatchedTargets: () => () => {},
-        notifyPluginSignal: () => 0,
+        notifyPluginChanged,
+        onWatchedTargets,
+        notifyPluginSignal,
         notifySystem: () => {},
       },
       logger,
@@ -211,6 +246,785 @@ describe("plugin bb.sdk bind gate", () => {
     vi.restoreAllMocks();
     await service.stop();
     await rm(workDir, { recursive: true, force: true });
+  });
+
+  describe("server entries of @get-bb/plugin", () => {
+    const trace: string[] = [];
+    const entry = (body: string, options = "") => `
+      import { z } from "zod";
+      import * as core from "@get-bb/plugin";
+      import { definePlugin } from "@get-bb/plugin/server";
+      const text = (id) => core.defineService(id, { read: core.method({ output: z.string() }) });
+      const trace = globalThis.__bbTrace;
+      export default definePlugin({ ${options} async apply(ctx) { ${body} } });
+    `;
+    async function install(id: string, serverSource: string) {
+      return service.installPath(
+        await writePlugin(workDir, { name: "bb-plugin-" + id, serverSource }),
+      );
+    }
+    async function update(id: string, source: string) {
+      await writeFile(join(workDir, "bb-plugin-" + id, "server.ts"), source);
+      return service.reload(id);
+    }
+    const writer = (version: string) =>
+      entry(
+        `
+        ctx.provide(text("writer"), { read: () => "${version}" });
+        ctx.effect(() => () => void trace.push("stop ${version}"));
+      `,
+        'provides: [text("writer")],',
+      );
+    beforeEach(async () => {
+      trace.length = 0;
+      vi.stubGlobal("__bbTrace", trace);
+      const modules = join(workDir, "node_modules");
+      await mkdir(join(modules, "@get-bb"), { recursive: true });
+      for (const name of ["@get-bb/plugin", "@get-bb/plugin-sdk", "zod"])
+        await symlink(
+          fileURLToPath(
+            new URL("../../../node_modules/" + name, import.meta.url),
+          ),
+          join(modules, name),
+          "junction",
+        );
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("publishes only committed hook decisions and revokes stale rechecks", async () => {
+      const save = vi.fn<(wake: () => Promise<void>) => void>();
+      vi.stubGlobal("__bbSave", save);
+      const gate = (action: string, extra = "") =>
+        entry(
+          `
+        ctx.on("threads/beforePurge", ({ threadId }) => {
+          trace.push(threadId);
+          return { action: "${action}" };
+        });
+        const wake = () => ctx.threads.recheckQueue();
+        globalThis.__bbSave(wake);
+        ${extra}
+      `,
+          "inject: [core.Threads],",
+        );
+      await install(
+        "earlier",
+        `export default (bb) => {
+        bb.experimental_hooks.on("thread.delete_finalize", () => ({ action: "proceed" }));
+      }`,
+      );
+      await install("gate", gate("wait"));
+      const list = () => service.hooks.listHooks("thread.delete_finalize");
+      const ask = async () => {
+        const records = list();
+        expect(records.map((record) => record.pluginId)).toEqual([
+          "earlier",
+          "gate",
+        ]);
+        const record = records[1]!;
+        return service.hooks.invokeHook(record, "finalize", async () =>
+          record.handler({ threadId: "thread", projectId: "project" }),
+        );
+      };
+      expect(await ask()).toEqual({ ok: true, value: { action: "wait" } });
+      const wake = save.mock.calls[0]![0];
+      const old = list()[1]!.handler;
+      expect(
+        await update("gate", gate("proceed", "await wake()")),
+      ).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("not active"),
+      });
+      await expect(save.mock.calls[1]![0]()).rejects.toThrow();
+      expect(requestQueueDrain).not.toHaveBeenCalled();
+      expect(await ask()).toEqual({ ok: true, value: { action: "wait" } });
+      await wake();
+      expect(requestQueueDrain).toHaveBeenCalledOnce();
+      expect(await update("gate", gate("proceed"))).toMatchObject({ ok: true });
+      await expect(wake()).rejects.toThrow();
+      expect(() => old({ threadId: "stale", projectId: "project" })).toThrow();
+      expect(await ask()).toEqual({ ok: true, value: { action: "proceed" } });
+      expect(trace).toEqual(["thread", "thread", "thread"]);
+      const latest = save.mock.calls[2]![0];
+      await latest();
+      await service.setEnabled("gate", false);
+      await expect(latest()).rejects.toThrow();
+      expect(requestQueueDrain).toHaveBeenCalledTimes(2);
+      expect(list().map((record) => record.pluginId)).toEqual(["earlier"]);
+    });
+
+    it("runs install handlers only after a fresh install", async () => {
+      const source = entry(
+        `
+        ctx.lifecycle.onInstall(async () => {
+          await Promise.resolve();
+          trace.push("first");
+        });
+        ctx.lifecycle.onInstall(() => { throw new Error("ignored failure"); });
+        ctx.lifecycle.onInstall(() => void trace.push("last"));
+      `,
+        "inject: [core.Lifecycle],",
+      );
+      expect(await install("installed", source)).toMatchObject({
+        status: "running",
+      });
+      expect(trace).toEqual(["first", "last"]);
+      await install("installed", source);
+      await service.reload("installed");
+      await service.setEnabled("installed", false);
+      await service.setEnabled("installed", true);
+      expect(trace).toEqual(["first", "last"]);
+      await service.remove("installed");
+      await install("installed", source);
+      expect(trace).toEqual(["first", "last", "first", "last"]);
+    });
+
+    it("keeps agent selection and instructions on the version that is running", async () => {
+      expect(
+        await install(
+          "guide",
+          entry(
+            `
+        ctx.on("agents/configure", ({ project }) => ({ instructions: project.name }));
+        ctx.on("agents/instructions", () => "Guide");
+      `,
+            "inject: [core.Agents],",
+          ),
+        ),
+      ).toMatchObject({ status: "running" });
+      const resolve = () =>
+        service.resolveAgentConfiguration({
+          context: agentConfigurationContext("example"),
+          skillIdsByPlugin: new Map(),
+        });
+      expect((await resolve()).dynamicInstructions).toContainEqual({
+        pluginId: "guide",
+        text: "Configure fixture",
+      });
+      expect(service.listInstructionContributions()).toHaveLength(1);
+      await service.setEnabled("guide", false);
+      expect((await resolve()).dynamicInstructions).toEqual([]);
+      expect(service.listInstructionContributions()).toHaveLength(0);
+    });
+
+    it("publishes a typed tool and refuses old handles after disable", async () => {
+      expect(
+        await install(
+          "typed",
+          entry(
+            `
+        ctx.agents.tool({
+          name: "lookup",
+          description: "Lookup",
+          input: z.object({ id: z.number() }).transform(({ id }) => id),
+          execute(value, call) { trace.push(value + ":" + call.callId); return "ok"; },
+        });
+      `,
+            "inject: [core.Agents],",
+          ),
+        ),
+      ).toMatchObject({ status: "running" });
+      const found = service.findAgentTool("lookup");
+      if (!found) throw new Error("Missing tool");
+      expect(found.record.inputSchema).toMatchObject({
+        properties: { id: { type: "number" } },
+      });
+      const invoke = (input: unknown) =>
+        service.invokeAgentTool({
+          ...found,
+          input,
+          ctx: {
+            threadId: "t",
+            projectId: "p",
+            callId: "call",
+            signal: new AbortController().signal,
+          },
+        });
+      expect((await invoke({})).success).toBe(false);
+      expect((await invoke({ id: 7 })).success).toBe(true);
+      await service.setEnabled("typed", false);
+      expect((await invoke({ id: 9 })).success).toBe(false);
+      expect(trace).toEqual(["7:call"]);
+    });
+
+    it("uses the same model discovery request for bound and unbound execution options", async () => {
+      expect(
+        await install(
+          "models",
+          entry(
+            `ctx.effect(() => {
+          globalThis.__bbRead = () =>
+            ctx.providers.models("codex", { environmentId: "env", selectedModel: "saved" });
+        });`,
+            "inject: [core.Providers],",
+          ),
+        ),
+      ).toMatchObject({ status: "running" });
+      service.bindSdk({ baseUrl: "http://127.0.0.1:9" });
+      const requests: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        requests.push(String(input));
+        return Response.json({ models: [] });
+      });
+      const { sdk } = requireApi(service, "models");
+      const route = {
+        environmentId: "env",
+        providerId: "codex",
+        selectedModel: "saved",
+      };
+      await sdk.system.executionOptions(route);
+      await sdk.providers.models(route);
+      await (Reflect.get(globalThis, "__bbRead") as () => Promise<unknown>)();
+      Reflect.deleteProperty(globalThis, "__bbRead");
+      expect(requests).toHaveLength(3);
+      expect(new Set(requests).size).toBe(1);
+      expect(requests[0]).toContain("selectedModel=saved");
+    });
+    it("keeps server information live without reading the loopback address at activation", async () => {
+      let read: () => {
+        appUrl: string | null;
+        loopbackBaseUrl: string;
+      } = () => {
+        throw Error("Missing service");
+      };
+      vi.stubGlobal("__captureServerInfo", (getter: typeof read) => {
+        read = getter;
+      });
+      expect(
+        await install(
+          "server-info",
+          entry(
+            "globalThis.__captureServerInfo(() => ({ appUrl: ctx.server.appUrl, loopbackBaseUrl: ctx.server.loopbackBaseUrl }));",
+            "inject: [core.Server],",
+          ),
+        ),
+      ).toMatchObject({ status: "running" });
+      expect(read).toThrow(/not available until the server is listening/);
+      service.bindSdk({ baseUrl: "http://127.0.0.1:9" });
+      expect(read()).toEqual({ appUrl, loopbackBaseUrl: "http://127.0.0.1:9" });
+      appUrl = null;
+      expect(read().appUrl).toBeNull();
+      await service.setEnabled("server-info", false);
+      expect(read).toThrow();
+    });
+
+    it("sends the same requests as the V1 SDK, and none before the server listens or after a stop", async () => {
+      type Services = {
+        readonly [
+          K in
+            | "environments"
+            | "files"
+            | "hosts"
+            | "preferences"
+            | "projects"
+            | "system"
+            | "threads"
+        ]: Client<(typeof core)[Capitalize<K>]>;
+      };
+      let bound: Services | undefined;
+      vi.stubGlobal("__bbCapture", (ctx: Services) => {
+        bound = ctx;
+      });
+      expect(
+        await install(
+          "resources",
+          entry(
+            "globalThis.__bbCapture(ctx);",
+            "inject: [core.Environments, core.Files, core.Hosts, core.Preferences, core.Projects, core.System, core.Threads],",
+          ),
+        ),
+      ).toMatchObject({ status: "running" });
+      if (!bound) throw new Error("Services not available");
+      const ctx = bound;
+      await expect(ctx.hosts.get("host_test")).rejects.toThrow(
+        /not available until the server is listening/,
+      );
+      await expect(ctx.threads.queue.list()).rejects.toThrow(
+        /not available until the server is listening/,
+      );
+      service.bindSdk({ baseUrl: "http://127.0.0.1:9" });
+      const { sdk } = requireApi(service, "resources");
+      const requests: unknown[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        requests.push([String(input), init?.method, init?.body]);
+        return Response.json(
+          init?.method === "GET"
+            ? []
+            : { id: "created", ok: true, delivery: "sent" },
+        );
+      });
+      const hostId = "host_test";
+      const threadId = "thread";
+      const row = { threadId, id: "row" };
+      const queued = { threadId, queuedMessageId: "row" };
+      const create = {
+        projectId: PERSONAL_PROJECT_ID,
+        hold: "plugin",
+      } as const;
+      const read = { path: "/repo/a", rootPath: "/repo", ref: "HEAD" };
+      const preference = {
+        key: "sidebar.sectionOrder" as const,
+        value: ["proj_a"],
+        expectedRevision: 4,
+      };
+      const retry = {
+        turnRequestId: "creq_aaaaaaaaaa",
+        sendAt: 123,
+        reason: "reset",
+      };
+      const spawn = {
+        projectId: "project",
+        environment: { type: "project-default" as const },
+        prompt: "work",
+      };
+      const events = { order: "asc", limit: 10 } as const;
+      const metadata = { set: { flag: true } };
+      const pairs: [() => Promise<unknown>, () => Promise<unknown>][] = [
+        [
+          () => sdk.hosts.list({ includeCreating: true }),
+          () => ctx.hosts.list({ includeCreating: true }),
+        ],
+        [
+          () => sdk.environments.experimental_create(create),
+          () => ctx.environments.create(create),
+        ],
+        [
+          () =>
+            sdk.projects.branches({ hostId, projectId: PERSONAL_PROJECT_ID }),
+          () => ctx.projects.branches(PERSONAL_PROJECT_ID, { hostId }),
+        ],
+        [
+          () => sdk.files.read({ ...read, hostId }),
+          () => ctx.files.onHost(hostId).read(read),
+        ],
+        [() => sdk.system.config(), () => ctx.system.config()],
+        [
+          () => sdk.system.version({ force: true }),
+          () => ctx.system.version({ force: true }),
+        ],
+        [
+          () => sdk.system.uiPreferences.set(preference),
+          () => ctx.preferences.set(preference),
+        ],
+        [
+          () => sdk.system.updateExperiments({ sidebarPagination: false }),
+          () =>
+            ctx.system.settings.updateExperiments({ sidebarPagination: false }),
+        ],
+        [
+          () => sdk.threads.retry({ threadId, ...retry }),
+          () => ctx.threads.retry(threadId, retry),
+        ],
+        [
+          () => sdk.threads.queue.list({ threadId }),
+          () => ctx.threads.queue.list({ threadId }),
+        ],
+        [
+          () => sdk.threads.queuedMessages.send({ ...queued, mode: "auto" }),
+          () => ctx.threads.queue.send(row),
+        ],
+        [
+          () => sdk.threads.queuedMessages.delete(queued),
+          () => ctx.threads.queue.cancel(row),
+        ],
+        [() => sdk.threads.spawn(spawn), () => ctx.threads.spawn(spawn)],
+        [
+          () => sdk.threads.fork({ sourceThreadId: threadId }),
+          () => ctx.threads.fork(threadId),
+        ],
+        [() => sdk.threads.get({ threadId }), () => ctx.threads.get(threadId)],
+        [
+          () =>
+            sdk.threads.send({
+              threadId,
+              input: [{ type: "text", text: "work", mentions: [] }],
+              mode: "auto",
+            }),
+          () => ctx.threads.send(threadId, "work"),
+        ],
+        [
+          () => sdk.threads.updatePluginMetadata({ threadId, ...metadata }),
+          () => ctx.threads.metadata.update(threadId, metadata),
+        ],
+        [
+          () => sdk.threads.interactions.list({ threadId }),
+          () => ctx.threads.interactions.list(threadId),
+        ],
+        [
+          () => sdk.threads.events.list({ threadId, ...events }),
+          () => ctx.threads.events.list(threadId, events),
+        ],
+        [
+          () =>
+            sdk.threads.experimental_listDescendants({ threadIds: [threadId] }),
+          () => ctx.threads.relationships.descendants(threadId),
+        ],
+      ];
+      const sent = async (call: () => Promise<unknown>) => {
+        await call().catch(() => {});
+        return requests.splice(0);
+      };
+      for (const [v1, now] of pairs) {
+        const expected = await sent(v1);
+        expect(expected, String(v1)).toHaveLength(1);
+        expect(await sent(now), String(now)).toEqual(expected);
+      }
+      expect(JSON.stringify(await sent(pairs[1]![1]))).toContain(
+        "plugin:resources",
+      );
+      expect(
+        JSON.stringify(await sent(() => ctx.threads.spawn(spawn))),
+      ).toContain('\\"originPluginId\\":\\"resources\\"');
+      const files = ctx.files.onHost(hostId);
+      await service.setEnabled("resources", false);
+      await expect(ctx.threads.send(threadId, "late")).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      for (const late of [
+        () => files.read(read),
+        ...pairs.map(([, now]) => now),
+      ])
+        await expect((async () => late())(), String(late)).rejects.toThrow();
+      expect(requests).toEqual([]);
+    });
+
+    it("keeps the whole diamond serving until every replacement is ready and rolls back a failed leaf", async () => {
+      const gate = createDeferredPromise<void>();
+      const entered = createDeferredPromise<void>();
+      const stops: string[] = [];
+      vi.stubGlobal("__diamond", {
+        gate: gate.promise,
+        entered: () => entered.resolve(),
+        stops,
+      });
+      const source = (version: string, sides = ["left", "right"]) =>
+        entry(
+          `
+        ctx.effect(() => () => void globalThis.__diamond.stops.push("source:${version}"));
+        ${sides.map((side) => `ctx.provide(text("source/${side}"), { read: () => "${version}" });`).join("")}
+      `,
+          `provides: [${sides.map((side) => `text("source/${side}")`).join()}],`,
+        );
+      await install("source", source("one"));
+      for (const [side, from] of [
+        ["left", "sourceLeft"],
+        ["right", "sourceRight"],
+      ] as const)
+        await install(
+          side,
+          entry(
+            `
+        const version = await ctx.${from}.read();
+        ctx.effect(() => () => void globalThis.__diamond.stops.push("${side}:" + version));
+        ctx.provide(text("${side}/pass"), { read: () => ctx.${from}.read() });
+      `,
+            `inject: [text("source/${side}")], provides: [text("${side}/pass")],`,
+          ),
+        );
+      await install(
+        "sink",
+        entry(
+          `
+        const state = globalThis.__diamond;
+        const pair = async () => (await ctx.leftPass.read()) + "/" + (await ctx.rightPass.read());
+        const initial = await pair();
+        ctx.cli.register({ name: "pair", summary: "Read both", run: async () => ({ exitCode: 0, stdout: await pair() }) });
+        ctx.effect(() => () => void state.stops.push("sink:" + initial));
+        if (initial === "bad/bad") throw new Error("leaf rejected pair");
+        if (initial === "two/two") { state.entered(); await state.gate; }
+      `,
+          'inject: [core.Cli, text("left/pass"), text("right/pass")],',
+        ),
+      );
+      await install(
+        "unrelated",
+        entry(
+          'ctx.effect(() => { trace.push("on"); return () => void trace.push("off"); });',
+        ),
+      );
+      const ids = ["source", "left", "right", "sink"];
+      const current = () => ids.map((id) => requireApi(service, id));
+      const old = current();
+      const unrelated = requireApi(service, "unrelated");
+      const read = () => service.runCliCommand("sink", ["pair"], {});
+      const unchanged = async () => {
+        current().forEach((api, i) => expect(api === old[i]).toBe(true));
+        expect(await read()).toMatchObject({ stdout: "one/one" });
+        expect(stops).toEqual([]);
+      };
+      await unchanged();
+      for (const [broken, error] of [
+        [source("bad"), "leaf rejected pair"],
+        [source("partial", ["left"]), "source/right"],
+        [entry("", 'inject: [text("left/pass")],'), ""],
+        [
+          entry(
+            "",
+            'inject: [text("left/pass")], provides: [text("source/left")],',
+          ),
+          "Cyclic dependency",
+        ],
+      ] as const) {
+        expect(await update("source", broken)).toMatchObject({
+          ok: false,
+          error: expect.stringContaining(error),
+        });
+        await unchanged();
+      }
+      const pending = update("source", source("two"));
+      try {
+        await entered.promise;
+        await unchanged();
+      } finally {
+        gate.resolve();
+      }
+      expect(await pending).toMatchObject({ ok: true });
+      current().forEach((api, i) => expect(api === old[i]).toBe(false));
+      expect(await read()).toMatchObject({ stdout: "two/two" });
+      expect(stops[0]).toBe("sink:one/one");
+      expect(stops.slice(1, 3).sort()).toEqual(["left:one", "right:one"]);
+      expect(stops.slice(3)).toEqual(["source:one"]);
+      expect(requireApi(service, "unrelated") === unrelated).toBe(true);
+      expect(trace).toEqual(["on"]);
+    });
+
+    it("serializes overlapping reloads against the latest committed inputs", async () => {
+      const gate = createDeferredPromise<void>();
+      const ready = createDeferredPromise<void>();
+      vi.stubGlobal("__group", {
+        paused: gate.promise,
+        entered: () => ready.resolve(),
+      });
+      const source = (name: string, n: number) =>
+        entry(
+          `ctx.provide(text("${name}"), { read: () => "${n}" });`,
+          `provides: [text("${name}")],`,
+        );
+      for (const name of ["a", "b"]) await install(name, source(name, 1));
+      await install(
+        "pair",
+        entry(
+          `
+        const value = (await ctx.a.read()) + (await ctx.b.read());
+        trace.push(value);
+        if (value === "21") { globalThis.__group.entered(); await globalThis.__group.paused; }
+        if (value === "22") throw new Error("unavailable pair");
+        ctx.cli.register({ name: "value", summary: "Read pair", run: () => ({ exitCode: 0, stdout: value }) });
+      `,
+          'inject: [text("a"), text("b"), core.Cli],',
+        ),
+      );
+      const read = async () =>
+        (await service.runCliCommand("pair", ["value"], {})).stdout;
+      const change = (name: string, n: number) => update(name, source(name, n));
+      const first = change("a", 2);
+      await ready.promise;
+      const second = change("b", 2);
+      try {
+        expect(await read()).toBe("11");
+      } finally {
+        gate.resolve();
+      }
+      expect(await first).toMatchObject({ ok: true });
+      expect(await second).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("unavailable pair"),
+      });
+      expect(await read()).toBe("21");
+      expect(await change("b", 3)).toMatchObject({ ok: true });
+      expect(await read()).toBe("23");
+      expect(trace).toEqual(["11", "21", "22", "23"]);
+    });
+
+    it("sends one frame per subscribed client per refresh burst across reconnects", async () => {
+      const save = vi.fn<(refresh: () => void) => void>();
+      vi.stubGlobal("__bbSave", save);
+      await install(
+        "source",
+        entry(
+          `
+        const view = ctx.provide(Jobs, { rows: () => 1 });
+        globalThis.__bbSave(() => view.refresh("rows", "selected"));
+      `,
+          "provides: [Jobs],",
+        ).replace(
+          "export default",
+          'const Jobs = core.defineService("source", { rows: core.state({ id: z.string(), output: z.number() }) }); export default',
+        ),
+      );
+      const refresh = save.mock.calls[0]![0];
+      const hub = new NotificationHub();
+      notifyPluginChanged.mockImplementation((id, tags) =>
+        hub.notifyPluginChanged(id, tags),
+      );
+      const clients = Array.from({ length: 8 }, () => createMockHubSocket());
+      const target = { kind: "plugin", pluginId: "source" } as const;
+      for (const socket of clients) hub.subscribe(socket, target);
+      try {
+        for (const socket of clients) {
+          hub.unregisterClient(socket);
+          for (let n = 0; n < 64; n++) refresh();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          for (const client of clients) {
+            const frames = client.messages.splice(0);
+            expect(frames).toHaveLength(client === socket ? 0 : 1);
+            if (client !== socket)
+              expect(JSON.parse(frames[0]!)).toMatchObject({
+                entity: "plugin",
+                pluginId: "source",
+                tags: [expect.stringMatching(/^read:svc\.source\.rows:/)],
+              });
+          }
+          hub.subscribe(socket, target);
+        }
+      } finally {
+        for (const socket of clients) hub.unregisterClient(socket);
+        notifyPluginChanged.mockReset();
+      }
+    });
+
+    it("does not expose staged watches, signals or background work from a dependent", async () => {
+      await install("writer", writer("one"));
+      const old = requireApi(service, "writer");
+      await install(
+        "listener",
+        entry(
+          `
+        const value = await ctx.writer.read();
+        const view = ctx.provide(Snapshot, { value: { read: () => value, watch: () => {} } });
+        if (value === "rejected") {
+          await view.emit("changed", value);
+          throw new Error("reject after registration");
+        }
+        if (value === "exclusive") ctx.background.service("work", () => void trace.push("started"));
+        ctx.cli.register({ name: "notice", summary: "Notify", async run() {
+          await view.emit("changed", value);
+          return { exitCode: 0, stdout: value };
+        } });
+      `,
+          'inject: [text("writer"), core.Cli, core.Background], provides: [Snapshot],',
+        ).replace(
+          "export default",
+          'const Snapshot = core.defineService("listener", { value: core.state({ output: z.string() }), changed: core.event(z.string(), { alias: "change" }) }); export default',
+        ),
+      );
+      const listener = requireApi(service, "listener");
+      const watching = onWatchedTargets.mock.calls.length;
+      expect(watching).toBeGreaterThan(0);
+      expect(await update("writer", writer("rejected"))).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("reject after registration"),
+      });
+      expect(requireApi(service, "writer") === old).toBe(true);
+      expect(requireApi(service, "listener") === listener).toBe(true);
+      expect(onWatchedTargets).toHaveBeenCalledTimes(watching);
+      expect(notifyPluginSignal).not.toHaveBeenCalled();
+      const notice = () => service.runCliCommand("listener", ["notice"], {});
+      expect(await notice()).toMatchObject({ stdout: "one" });
+      expect(notifyPluginSignal).toHaveBeenCalledWith(
+        "listener",
+        "change",
+        "one",
+        expect.any(Function),
+      );
+      expect(await update("writer", writer("two"))).toMatchObject({ ok: true });
+      expect(onWatchedTargets).toHaveBeenCalledTimes(watching * 2);
+      expect(await notice()).toMatchObject({ stdout: "two" });
+      expect(trace).not.toContain("started");
+      expect(await update("writer", writer("exclusive"))).toMatchObject({
+        ok: true,
+      });
+      await vi.waitFor(() => expect(trace).toContain("started"));
+    });
+
+    it("finishes a suspended consumer's activation before withdrawing its provider", async () => {
+      const gate = createDeferredPromise<void>();
+      vi.stubGlobal("__bbGate", gate.promise);
+      await install(
+        "reader",
+        entry(
+          `
+        trace.push("start");
+        await globalThis.__bbGate;
+        trace.push(await ctx.writer.read());
+        ctx.effect(() => () => void trace.push("first"));
+        ctx.effect(() => () => void trace.push("second"));
+      `,
+          'inject: [text("writer")],',
+        ),
+      );
+      await install("writer", writer("one"));
+      await vi.waitFor(() => expect(trace).toEqual(["start"]));
+      const disabled = service.setEnabled("writer", false);
+      gate.resolve();
+      await disabled;
+      expect(trace).toEqual(["start", "one", "second", "first", "stop one"]);
+      expect(service.getApi("reader")).toBeUndefined();
+    });
+
+    it("rejects retained calls from a disposed consumer even while the provider remains live", async () => {
+      const save = vi.fn();
+      vi.stubGlobal("__bbSave", save);
+      await install("writer", writer("one"));
+      await install(
+        "observer",
+        entry(
+          "globalThis.__bbSave(ctx.writer.read);",
+          'inject: [text("writer")],',
+        ),
+      );
+      const read = save.mock.calls[0][0];
+      expect(await read()).toBe("one");
+      await service.setEnabled("observer", false);
+      await expect(read()).rejects.toThrow();
+      expect(service.getApi("writer")).toBeDefined();
+    });
+
+    it("can upgrade and roll back a live V1 entry without changing its storage identity", async () => {
+      const v1 = `export default async function plugin(bb) {
+        const trace = globalThis.__bbTrace;
+        trace.push("v1 " + (await bb.storage.kv.get("value") ?? "initial"));
+        await bb.storage.kv.set("value", "existing");
+        bb.onDispose(() => trace.push("stop v1"));
+      }`;
+      await install("writer", v1);
+      await install(
+        "reader",
+        entry(
+          `
+        const value = await ctx.writer.read();
+        ctx.effect(() => { trace.push("read " + value); return () => void trace.push("stop reader"); });
+      `,
+          'inject: [text("writer")],',
+        ),
+      );
+      const previous = service.getApi("writer");
+      expect(
+        await update("writer", entry("", 'inject: [text("absent")],')),
+      ).toMatchObject({ ok: false });
+      expect(service.getApi("writer")).toBe(previous);
+      expect(trace).toEqual(["v1 initial"]);
+      const upgraded = entry(
+        `
+        ctx.provide(text("writer"), { read: () => ctx.storage.kv.get("value") });
+        ctx.effect(() => () => void trace.push("stop upgraded"));
+      `,
+        'inject: [core.Storage], provides: [text("writer")],',
+      );
+      expect(await update("writer", upgraded)).toMatchObject({ ok: true });
+      await vi.waitFor(() =>
+        expect(trace).toEqual(["v1 initial", "stop v1", "read existing"]),
+      );
+      expect(await update("writer", v1)).toMatchObject({ ok: true });
+      expect(service.getApi("reader")).toBeUndefined();
+      expect(trace.slice(3)).toEqual([
+        "v1 existing",
+        "stop reader",
+        "stop upgraded",
+      ]);
+    });
   });
 
   it("throws a descriptive error before bindSdk and resolves after", async () => {
@@ -279,7 +1093,7 @@ describe("plugin bb.sdk bind gate", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("preserves no-context spawn and fork attribution", async () => {
+  it("attributes no-context spawns and forks to the calling plugin, even when they name another", async () => {
     const rootDir = await writePlugin(workDir, {
       name: "bb-plugin-metadata-attribution",
       serverSource: `export default function plugin() {}`,
@@ -329,7 +1143,7 @@ describe("plugin bb.sdk bind gate", () => {
       });
       expect(requests[1]).toMatchObject({
         origin: "plugin",
-        originPluginId: "legacy-plugin",
+        originPluginId: "metadata-attribution",
       });
 
       await operation({ origin: "sdk" });
@@ -590,6 +1404,7 @@ describe("plugin bb.sdk against a running server", () => {
       await server.pluginService.installPath(rootDir);
       const api = requireApi(server.pluginService, "meta-owner");
       const thread = createThread(server.db, server.deps.hub, {
+        createdByUserId: getOwnerUserId(server.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -695,6 +1510,7 @@ describe("plugin bb.sdk against a running server", () => {
       });
       for (const status of ["active", "stopping"] as const) {
         const candidate = createThread(server.db, server.deps.hub, {
+          createdByUserId: getOwnerUserId(server.db),
           projectId: project.id,
           environmentId: environment.id,
           providerId: "codex",
@@ -709,6 +1525,7 @@ describe("plugin bb.sdk against a running server", () => {
         ).resolves.toEqual({ status });
       }
       const archived = createThread(server.db, server.deps.hub, {
+        createdByUserId: getOwnerUserId(server.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -753,6 +1570,7 @@ describe("plugin bb.sdk against a running server", () => {
       });
       server.pluginService.bindSdk({ baseUrl: server.baseUrl });
       const thread = createThread(server.db, server.deps.hub, {
+        createdByUserId: getOwnerUserId(server.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -912,6 +1730,7 @@ describe("plugin bb.sdk against a running server", () => {
         projectId: project.id,
       });
       const thread = createThread(server.db, server.deps.hub, {
+        createdByUserId: getOwnerUserId(server.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -971,6 +1790,259 @@ describe("plugin bb.sdk against a running server", () => {
       delete lateGlobal.__bbRegisterLateConfigure;
       await server.pluginService.stop();
       await rm(workDir, { recursive: true, force: true });
+      await server.close();
+    }
+  });
+
+  it("keeps V1 calls to archived RPC and migrated services working across reload", async () => {
+    const server = await startTestServer({ seedFirstPartyProviders: false });
+    const workDir = await mkdtemp(join(tmpdir(), "bb-plugin-v1-interop-"));
+    const plugins = server.pluginService;
+    try {
+      plugins.bindSdk({ baseUrl: server.baseUrl });
+      const archive = await writePlugin(workDir, {
+        name: "bb-plugin-archive",
+        sdkVersion: "0.6.304",
+        serverSource:
+          'import { activate } from "./archive.mjs"; export default (bb) => activate(bb, () => {});',
+      });
+      await copyFile(
+        new URL(
+          "../../../../../packages/plugin-sdk/scripts/regression/archive/0.6.304.bundle",
+          import.meta.url,
+        ),
+        join(archive, "archive.mjs"),
+      );
+      const client = await writePlugin(workDir, {
+        name: "bb-plugin-caller",
+        sdkVersion: "0.6.304",
+        serverSource: "export default function plugin() {}",
+      });
+      for (const path of [archive, client]) {
+        expect(await plugins.installPath(path)).toMatchObject({
+          status: "running",
+        });
+      }
+      const limits = await plugins.installOfficialPlugin("concurrency-limit");
+      const push = await plugins.installOfficialPlugin("push-notifications");
+      const rpc = requireApi(plugins, "caller").sdk.plugins;
+      const call = (pluginId: string, method: string, input: JsonValue) =>
+        rpc.callRpc({ pluginId, method, input, outputSchema: z.unknown() });
+      const exercise = async (globalLimit: number) => {
+        expect(await call("archive", "echo", "from V1")).toBe("from V1");
+        await expect(call("archive", "echo", 123)).rejects.toMatchObject({
+          code: "invalid_input",
+        });
+        const settings = { globalLimit, hostOverrides: [] };
+        expect(
+          await call(limits.id, "setConfiguration", settings),
+        ).toMatchObject(settings);
+        expect(await call(limits.id, "getConfiguration", null)).toMatchObject(
+          settings,
+        );
+        expect(await call(push.id, "pushSubscriptions.list", {})).toEqual({
+          subscriptions: [],
+        });
+        const published = await rpc.experimental_discoverRpc({
+          method: "notifications.send",
+        });
+        expect(published.map((owner) => owner.pluginId)).toEqual([push.id]);
+        expect(
+          await call(push.id, "notifications.send", { title: "Local test" }),
+        ).toMatchObject({ ok: true, channels: expect.any(Array) });
+      };
+      await exercise(2);
+      for (const id of ["archive", limits.id, push.id]) {
+        expect(await plugins.reload(id)).toMatchObject({ ok: true });
+      }
+      await exercise(3);
+    } finally {
+      await plugins.stop();
+      await server.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the v1 inventory of all four unchanged usage providers through Provider Usage", async () => {
+    const server = await startTestServer({ seedFirstPartyProviders: false });
+    const plugins = server.pluginService;
+    try {
+      plugins.bindSdk({ baseUrl: server.baseUrl });
+      const ids = [
+        "account-pool",
+        "provider-acp",
+        "provider-claude-code",
+        "provider-codex",
+      ];
+      for (const name of ["provider-usage", ...ids]) {
+        expect(await plugins.installOfficialPlugin(name), name).toMatchObject({
+          status: name === "account-pool" ? "needs-configuration" : "running",
+        });
+      }
+      for (const method of [
+        "provider-usage.v1.listResources",
+        "provider-usage.v1.getResource",
+      ]) {
+        const published = plugins.discoverRpc({ method });
+        expect(published.map((item) => item.pluginId)).toEqual(ids);
+        for (const item of published.slice(1)) {
+          expect(item.inputSchema).toEqual(published[0].inputSchema);
+          expect(item.outputSchema).toEqual(published[0].outputSchema);
+        }
+      }
+      const result = await requireApi(
+        plugins,
+        "provider-codex",
+      ).sdk.plugins.callRpc({
+        pluginId: "bb--provider-usage",
+        method: "getUsage",
+        input: { force: false, machineIds: null, providerIds: [], maxAgeMs: 0 },
+        outputSchema: z.object({
+          machines: z.array(z.object({ id: z.string(), error: z.null() })),
+        }),
+      });
+      expect(result.machines).toContainEqual({
+        id: "source:account-pool",
+        error: null,
+      });
+    } finally {
+      await plugins.stop();
+      await server.close();
+    }
+  });
+
+  it("isolates incompatible usage sources without losing caller identity or stale readings", async () => {
+    const server = await startTestServer();
+    const plugins = server.pluginService;
+    const dir = await mkdtemp(join(tmpdir(), "bb-usage-"));
+    try {
+      plugins.bindSdk({ baseUrl: server.baseUrl });
+      expect(
+        await plugins.installOfficialPlugin("provider-usage"),
+      ).toMatchObject({ status: "running" });
+      const list = "provider-usage.v1.listResources";
+      const get = "provider-usage.v1.getResource";
+      const usage = "bb--provider-usage";
+      const calls: unknown[] = [];
+      let incompatible = false;
+      for (const id of ["quota", "partial"]) {
+        await plugins.installPath(
+          await writePlugin(dir, {
+            name: "bb-plugin-" + id,
+            serverSource: "export default function plugin() {}",
+          }),
+        );
+        const api = requireApi(plugins, id);
+        api.rpc.register(
+          defineRpcContract({
+            [list]: { input: z.object({}), output: z.json() },
+          }),
+          {
+            [list]: (_, call) => {
+              calls.push(call.experimental_caller);
+              if (incompatible && id === "quota")
+                return { label: id, resources: "wrong version" };
+              return {
+                label: id,
+                resources: [
+                  {
+                    id: "main",
+                    label: "Main",
+                    providerId: "test",
+                    scope: { kind: "shared" },
+                  },
+                ],
+              };
+            },
+          },
+          { experimental_discoverable: true },
+        );
+        if (id === "quota")
+          api.rpc.register(
+            defineRpcContract({
+              [get]: {
+                input: z.object({
+                  resourceId: z.string(),
+                  refresh: z.boolean(),
+                }),
+                output: z.json(),
+              },
+            }),
+            {
+              [get]: (_, call) => {
+                calls.push(call.experimental_caller);
+                if (incompatible) return { observedAt: null, usage: null };
+                return {
+                  observedAt: 1,
+                  usage: {
+                    status: "ok",
+                    accountEmail: null,
+                    planLabel: "Standard",
+                    windows: [],
+                  },
+                };
+              },
+            },
+            { experimental_discoverable: true },
+          );
+      }
+      const read = () =>
+        requireApi(plugins, "quota").sdk.plugins.callRpc({
+          pluginId: usage,
+          method: "getUsage",
+          input: {
+            force: true,
+            machineIds: null,
+            providerIds: ["test"],
+            maxAgeMs: 0,
+          },
+          outputSchema: z.object({
+            machines: z.array(
+              z.object({
+                id: z.string(),
+                error: z.string().nullable(),
+                providers: z.array(z.json()),
+              }),
+            ),
+          }),
+        });
+      const first = await read();
+      expect(first.machines.find((m) => m.id === "source:quota")).toMatchObject(
+        { error: null, providers: [{ usage: { planLabel: "Standard" } }] },
+      );
+      expect(
+        first.machines.find((m) => m.id === "source:partial"),
+      ).toMatchObject({
+        providers: [
+          {
+            usage: {
+              status: "error",
+              message: "Usage could not be refreshed.",
+            },
+          },
+        ],
+      });
+      expect(calls).toEqual(Array(3).fill({ kind: "plugin", pluginId: usage }));
+      incompatible = true;
+      await plugins.setEnabled("partial", false);
+      const second = await read();
+      expect(second.machines.some((m) => m.id === "source:partial")).toBe(
+        false,
+      );
+      expect(
+        second.machines.find((m) => m.id === "source:quota"),
+      ).toMatchObject({
+        error: "Usage resources could not be listed.",
+        providers: [
+          {
+            usage: { planLabel: "Standard" },
+            refreshError: "Usage could not be refreshed.",
+          },
+        ],
+      });
+    } finally {
+      await plugins.stop();
+      await rm(dir, { recursive: true, force: true });
       await server.close();
     }
   });
@@ -1296,6 +2368,7 @@ describe("plugin bb.sdk against a running server", () => {
       expect(JSON.stringify(allThreads)).not.toContain(launchMarker);
 
       const operable = createThread(server.db, server.deps.hub, {
+        createdByUserId: getOwnerUserId(server.db),
         environmentId: environment.id,
         originPluginId: "spawner",
         pluginMetadata: {

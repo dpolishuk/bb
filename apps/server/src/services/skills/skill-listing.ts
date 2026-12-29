@@ -340,7 +340,7 @@ async function buildProjectSkillIndex(
     listNativeRootSkills(deps, {
       registrations: skillProviders,
       sharedRoots: sharedSkillNativeRoots(deps),
-      hostId,
+      scope: { hostId, projectId: args.workspace.projectId, threadId: null },
       cwd: args.workspace.cwd,
     }),
     listServerSkills(deps),
@@ -433,6 +433,7 @@ function projectSkillIndex(
 ): Promise<ProjectSkillIndex> {
   return deps.projectSkillIndexes.run(
     JSON.stringify([
+      args.workspace.projectId,
       args.workspace.hostId,
       args.workspace.cwd,
       deps.providerRegistry.getRegistrationRevision(),
@@ -707,7 +708,7 @@ export async function writeProjectSkill(
     throw new ApiError(
       409,
       "invalid_request",
-      "No workspace resolved for this project's skills",
+      "No folder resolved for this project's skills",
     );
   }
   if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {
@@ -782,7 +783,7 @@ export async function deleteProjectSkill(
     throw new ApiError(
       409,
       "invalid_request",
-      "No workspace resolved for this project's skills",
+      "No folder resolved for this project's skills",
     );
   }
   if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {

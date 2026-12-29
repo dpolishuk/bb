@@ -6,11 +6,13 @@ import {
   isStoredTurnProviderCompactionRunning,
   getLastStoredProviderThreadId,
   getLastStoredTurnRequestEvent,
+  getOwnerUserId,
   getStoredProviderSession,
   getStoredTurnRequestEventForTurn,
   getThread,
   listStoredTurnStartedKeys,
   noopNotifier,
+  setMemberThreadState,
   supersedeQueuedRetriesInTransaction,
   updateThread,
   type StoredTurnRequestEventRow,
@@ -90,6 +92,7 @@ interface ClientTurnRequestedEventArgs {
   originPluginId: string | null;
   requestMethod: "thread/start" | "turn/start";
   senderThreadId: string | null;
+  senderUserId: string | null;
   source: "spawn" | "tell";
   systemMessageKind?: SystemMessageKind;
   systemMessageSubject?: SystemMessageSubject | null;
@@ -211,6 +214,7 @@ function buildClientTurnRequestedEventData(
         }
       : {}),
     senderThreadId: args.senderThreadId,
+    senderUserId: args.senderUserId,
     ...(args.originPluginId !== null
       ? { originPluginId: args.originPluginId }
       : {}),
@@ -324,6 +328,15 @@ function applyUserTurnReadForEvent(
     return null;
   }
 
+  const { senderUserId } = args.data;
+  if (senderUserId != null && senderUserId !== getOwnerUserId(db)) {
+    setMemberThreadState(db, {
+      userId: senderUserId,
+      threadId: args.threadId,
+      set: { lastReadAt: Date.now() },
+    });
+    return null;
+  }
   const previousThread = getThread(db, args.threadId);
   const updatedThread = updateThread(db, noopNotifier, args.threadId, {
     lastReadAt: Date.now(),
@@ -668,7 +681,7 @@ export function buildCwdBranchEntries(
     {
       type: "step",
       key: WORKSPACE_PROVISIONING_STEP_KEYS.workspacePath,
-      text: `Using workspace: ${args.path}`,
+      text: `Using folder: ${args.path}`,
       status: "completed",
       startedAt: now,
     },

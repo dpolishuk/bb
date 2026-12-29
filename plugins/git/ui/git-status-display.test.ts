@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { experimental_PluginRpcCallError } from "@get-bb/plugin-sdk";
+import { CallError } from "@get-bb/plugin/server";
 import type { WorkspaceStatus } from "../contract.js";
 import {
   makeWorkspaceMergeBase,
@@ -77,7 +77,7 @@ describe("workspace-status", () => {
         errorMessage: "Environment unavailable",
         workspaceDeleted: true,
       }),
-    ).toMatchObject({ label: "Unknown", summary: "Workspace not found." });
+    ).toMatchObject({ label: "Unknown", summary: "Folder not found." });
   });
 });
 
@@ -85,25 +85,25 @@ describe("gitStatusErrorMessage", () => {
   it("shows the Git plugin's refusal message", () => {
     expect(
       gitStatusErrorMessage(
-        new experimental_PluginRpcCallError({
+        new CallError({
           code: "conflict",
-          message: "Workspace is still starting.",
+          message: "Environment is still starting.",
         }),
       ),
-    ).toBe("Workspace is still starting.");
+    ).toBe("Environment is still starting.");
   });
 
   it("hides transport and handler failures behind a generic message", () => {
     expect(
       gitStatusErrorMessage(
-        new experimental_PluginRpcCallError({
+        new CallError({
           code: "transport_error",
           message: "bb connect hit a temporary problem",
         }),
       ),
-    ).toBe("Workspace status unavailable.");
+    ).toBe("Git status unavailable.");
     expect(gitStatusErrorMessage(new Error("boom"))).toBe(
-      "Workspace status unavailable.",
+      "Git status unavailable.",
     );
     expect(gitStatusErrorMessage(null)).toBeNull();
   });

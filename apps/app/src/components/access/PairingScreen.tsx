@@ -5,6 +5,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { PAIR_ROUTE_PATH, type AccessSignOutReason } from "@/lib/access-state";
 import { getBbDesktopInfo } from "@/lib/bb-desktop";
 import { getNativeShell, type NativeShell } from "@/lib/native-shell";
+import {
+  RECOMMENDED_MOBILE_APP,
+  mobileAppInstall,
+} from "@/lib/native-shell/mobile-app-update";
 import { z } from "zod";
 import {
   formatPairingCodeInput,
@@ -65,8 +69,30 @@ function NativeShellSignIn({ shell }: { shell: NativeShell }) {
   );
 }
 
+const NO_ACCESS: Partial<Record<AccessSignOutReason, string>> = {
+  person_removed:
+    "This bb isn't shared with you any more. Ask its owner for a new invite.",
+  sharing_off: "The owner of this bb has turned sharing off.",
+};
+
 export function PairingScreen(props: PairingScreenProps) {
   const shell = getNativeShell();
+  const [usesCode, setUsesCode] = useState(false);
+  const noAccess = NO_ACCESS[props.reason];
+  if (noAccess !== undefined && !usesCode)
+    return (
+      <main className="flex min-h-dvh items-center justify-center bg-background px-4">
+        <div className="w-full max-w-sm space-y-4 rounded-lg border border-border bg-card p-5">
+          <div className="space-y-1">
+            <h1 className="text-base font-semibold">You can't open this bb</h1>
+            <p className="text-sm text-subtle-foreground">{noAccess}</p>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => setUsesCode(true)}>
+            Use a pairing code
+          </Button>
+        </div>
+      </main>
+    );
   return shell?.handshake.deviceAccess === "sign-in" ? (
     <NativeShellSignIn shell={shell} />
   ) : (
@@ -75,6 +101,7 @@ export function PairingScreen(props: PairingScreenProps) {
 }
 
 function CodePairingScreen({ reason }: PairingScreenProps) {
+  const mobileApp = mobileAppInstall(getNativeShell()?.handshake ?? null, true);
   const [code, setCode] = useState(() =>
     window.location.pathname === PAIR_ROUTE_PATH
       ? (pairingCodeFromHash(window.location.hash) ?? "")
@@ -124,6 +151,20 @@ function CodePairingScreen({ reason }: PairingScreenProps) {
               This browser signed in over HTTPS, so it can't use that sign-in on
               this plain HTTP address. Open the HTTPS address, or sign in again
               here.
+            </p>
+          )}
+          {mobileApp?.updateNeeded === true && (
+            <p className="text-sm text-subtle-foreground">
+              {RECOMMENDED_MOBILE_APP.updateReason}{" "}
+              <a
+                href={mobileApp.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline underline-offset-2"
+              >
+                Get the latest app
+              </a>{" "}
+              and it signs in for you, or enter a code below.
             </p>
           )}
         </div>

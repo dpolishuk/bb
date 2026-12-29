@@ -12,6 +12,7 @@
     "bb/no-comments": "error"
   },
   "ignorePatterns": [
+    "plugins/mcp-gateway/conformance/upstream/**",
     "**/node_modules/**",
     "**/dist/**",
     "**/coverage/**",
@@ -27,6 +28,9 @@
     {
       "files": [
         "packages/domain/src/native-roots.ts",
+        "packages/plugin/src/*.{ts,tsx}",
+        "packages/plugin/src/internal/*.{ts,tsx}",
+        "packages/plugin/src/testing/*.{ts,tsx}",
         "packages/plugin-sdk/src/*.{ts,tsx}",
         "packages/plugin-sdk/src/internal/*.{ts,tsx}",
         "packages/plugin-sdk/src/testing/*.{ts,tsx}"
@@ -265,7 +269,8 @@
     {
       "files": ["plugins/**/*.{ts,tsx,mts,cts,js,mjs,cjs}"],
       "rules": {
-        "bb/forkable-plugin-imports": "error"
+        "bb/forkable-plugin-imports": "error",
+        "bb/no-copied-contract": "error"
       }
     },
     {
@@ -306,7 +311,8 @@
         "plugins/**/*.{ts,tsx}"
       ],
       "rules": {
-        "bb/no-raw-resize-observer": "error"
+        "bb/no-raw-resize-observer": "error",
+        "bb/no-raw-activity-animation": "error"
       }
     },
     {
@@ -342,6 +348,17 @@
       ],
       "rules": {
         "bb/no-raw-resize-observer": "off"
+      }
+    },
+    {
+      "files": [
+        "packages/shared-ui/src/components/ui/activity-motion.tsx",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.stories.tsx"
+      ],
+      "rules": {
+        "bb/no-raw-activity-animation": "off"
       }
     }
   ]

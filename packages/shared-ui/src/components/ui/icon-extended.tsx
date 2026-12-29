@@ -1,4 +1,5 @@
 import type { IconSvgElement } from "@hugeicons/react";
+import Infinity01Icon from "@hugeicons/core-free-icons/Infinity01Icon";
 import KeyboardIcon from "@hugeicons/core-free-icons/KeyboardIcon";
 import AiBrain01Icon from "@hugeicons/core-free-icons/AiBrain01Icon";
 import AiBrowserIcon from "@hugeicons/core-free-icons/AiBrowserIcon";
@@ -102,8 +103,10 @@ import SortingAZ02Icon from "@hugeicons/core-free-icons/SortingAZ02Icon";
 import SortingNineOneIcon from "@hugeicons/core-free-icons/SortingNineOneIcon";
 import SortingOneNineIcon from "@hugeicons/core-free-icons/SortingOneNineIcon";
 import SortingZA01Icon from "@hugeicons/core-free-icons/SortingZA01Icon";
+import SparklesIcon from "@hugeicons/core-free-icons/SparklesIcon";
 import SquareIcon from "@hugeicons/core-free-icons/SquareIcon";
 import SquareUnlock02Icon from "@hugeicons/core-free-icons/SquareUnlock02Icon";
+import StopCircleIcon from "@hugeicons/core-free-icons/StopCircleIcon";
 import StarIcon from "@hugeicons/core-free-icons/StarIcon";
 import TestTube01Icon from "@hugeicons/core-free-icons/TestTube01Icon";
 import SpaceIcon from "@hugeicons/core-free-icons/SpaceIcon";
@@ -302,6 +305,7 @@ export const EXTENDED_ICON_MAP: ExtendedIconMap = {
   GitPullRequestDraft: GitPullRequestDraftIcon,
   Globe: InternetIcon,
   GridView: GridViewIcon,
+  Infinity: Infinity01Icon,
   Keyboard: KeyboardIcon,
   Laptop: LaptopIcon,
   Layers: Layers01Icon,
@@ -346,8 +350,10 @@ export const EXTENDED_ICON_MAP: ExtendedIconMap = {
   SortingOneNine: SortingOneNineIcon,
   SortingNineOne: SortingNineOneIcon,
   Space: SpaceIcon,
+  Sparkles: SparklesIcon,
   Square: SquareIcon,
   SquareUnlock02: SquareUnlock02Icon,
+  StopCircle: StopCircleIcon,
   Star: StarIcon,
   TextWrap: TextWrapIcon,
   TimeSchedule: TimeScheduleIcon,

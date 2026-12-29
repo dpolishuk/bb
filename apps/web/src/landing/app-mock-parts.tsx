@@ -373,7 +373,7 @@ export function MockComposer({
   running?: boolean | MockRunPhase[];
   className?: string;
 }) {
-  const env = environment ?? (project ? "Worktree" : "Personal workspace");
+  const env = environment ?? (project ? "Worktree" : "Personal folder");
   const checkout = branch === undefined ? (project ? "main" : null) : branch;
   const phases = typeof running === "boolean" ? null : running;
   return (
@@ -612,7 +612,6 @@ export function mockBlockMs(heightPx: number) {
 export const MOCK_ROW_EASE = "cubic-bezier(0.22, 0.61, 0.36, 1)";
 export const MOCK_PANEL_OPEN_MS = 900;
 export const MOCK_PANEL_EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
-export const MOCK_SLIDE_MS = 1400;
 export const MOCK_GLIDE_RATE = 0.02;
 export const MOCK_PACE_S = 1.1;
 export const MOCK_CHILD_REPORT_PAUSE_S = 2.5;
@@ -652,8 +651,6 @@ export const MOCK_TIMER_AFTER_S = 1;
 export const MOCK_TEST_RUN_S = 3.5;
 export const MOCK_LOOP_FADE_MS = 800;
 export const MOCK_LOOP_SCROLL_BACK_MS = 2000;
-export const MOCK_SLIDE_FIRST_HOLD_MS = 1050;
-export const MOCK_SLIDE_HOLD_MS = 2200;
 export const MOCK_SIDEBAR_SWAP_MS = 160;
 export const MOCK_SIDEBAR_MOVE_MS = 420;
 export const MOCK_CROSSFADE_IN_MS = 260;

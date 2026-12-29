@@ -2,7 +2,6 @@ import { appQueryClient } from "./lib/app-query-client";
 import { preloadCoreContributionParts } from "./lib/core-contribution-parts";
 import { environmentProvidersQueryOptions } from "./hooks/queries/environment-provider-queries";
 import { machineProvidersQueryOptions } from "./hooks/queries/machine-provider-queries";
-import { PluginUpdateJobsHost } from "./components/plugin/PluginUpdateJobsHost";
 import { LazyThreadDetailView } from "./views/thread-detail/LazyThreadDetailView";
 import { LazyRootComposeView } from "./views/LazyRootComposeView";
 import { useRouteState } from "./hooks/useRouteState";
@@ -32,6 +31,8 @@ import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
 import { useCodeRendererPreloads } from "./hooks/useCodeRendererPreloads";
 import { ScreenPaintSignal } from "./components/ScreenPaintSignal";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
+import { useMembershipSync } from "./hooks/queries/people-queries";
+import { useIsMember } from "./lib/membership";
 import { useWebSocket } from "./hooks/useWebSocket";
 import {
   AUTH_CALLBACK_ROUTE_PATH,
@@ -84,20 +85,21 @@ import {
 import { AppCommandProvider } from "./components/commands/AppCommandProvider";
 import { WindowFindHost } from "./components/layout/WindowFindHost";
 import { DesktopZoomIndicator } from "./components/layout/DesktopZoomIndicator";
-import { ProviderCliInstallLogDialogHost } from "./components/provider-cli/provider-cli-install";
+import { ProviderCliInstallLogDialogHost } from "./components/provider-cli/ProviderCliInstallLogDialogHost";
 import { ServerMoveOverlay } from "./components/machines/ServerMoveOverlay";
 import { OnboardingGate } from "./components/onboarding/OnboardingGate";
 import { AppUpdateHost } from "./components/app-update/AppUpdateHost";
-import { PluginInstallJobsHost } from "./components/plugin/PluginInstallJobsHost";
+import { PluginJobsHost } from "./components/plugin/PluginJobsHost";
 import { RouteLoadingSkeleton } from "./components/ui/route-loading-skeleton";
 import { ThreadTimelineLoadingSkeleton } from "./components/thread/timeline/ThreadTimelineLoadingSkeleton";
 import { trackCriticalLoad } from "./lib/split-prefetch";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
+import { loadSettingsViews } from "@/settings-sections/parts";
 
 const SettingsView = lazy(() =>
-  import("./views/SettingsView").then((m) => ({
-    default: m.SettingsView,
-  })),
+  Promise.all([import("./views/SettingsView"), loadSettingsViews()]).then(
+    ([m]) => ({ default: m.SettingsView }),
+  ),
 );
 const PluginsView = lazy(() =>
   import("./views/ToolsView").then((m) => ({
@@ -333,7 +335,9 @@ export function AppRoutes() {
   }, [isRootComposeView]);
   return (
     <AppLayout>
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={<RouteLoadingSkeleton isBoundedPane={false} variant="page" />}
+      >
         <Routes>
           <Route
             path="/settings/usage"
@@ -484,7 +488,13 @@ export function AppRoutes() {
                 fallback={
                   <RouteLoadingSkeleton
                     isBoundedPane={false}
-                    variant={isRootComposeView ? "root-compose" : "default"}
+                    variant={
+                      isRootComposeView
+                        ? "root-compose"
+                        : isThreadView
+                          ? "thread"
+                          : "page"
+                    }
                   >
                     {isThreadView ? <ThreadTimelineLoadingSkeleton /> : null}
                   </RouteLoadingSkeleton>
@@ -504,6 +514,7 @@ export function AppRoutes() {
 function PluginsRoute() {
   const { pluginId } = useParams<{ pluginId?: string }>();
   const { search } = useLocation();
+  if (useIsMember()) return <Navigate to={APP_ROOT_ROUTE_PATH} replace />;
   return (
     <PluginsView
       detailKey={
@@ -541,6 +552,7 @@ function LegacyMarketplaceRedirect() {
 
 export function App() {
   useWebSocket();
+  useMembershipSync();
   useDesktopThemeSync();
   useAppTheme();
   useFaviconColorSync();
@@ -577,8 +589,7 @@ export function App() {
             <ProviderCliInstallLogDialogHost />
             <ServerMoveOverlay />
             <AppUpdateHost />
-            <PluginInstallJobsHost />
-            <PluginUpdateJobsHost />
+            <PluginJobsHost />
           </AppFileExternalNavigationHost>
         </AppNavigationUrlHost>
       </AppCommandProvider>

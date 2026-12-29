@@ -5,6 +5,7 @@ import type {
 } from "@bb/server-contract";
 import {
   allTerminalsQueryKeyPrefix,
+  terminalSessionQueryKey,
   terminalsQueryKey,
   type TerminalQueryScope,
 } from "../queries/query-keys";
@@ -73,10 +74,31 @@ function terminalScopesForSession(
   ];
 }
 
+export function newestSession(
+  previous: TerminalSession | undefined,
+  session: TerminalSession,
+) {
+  return previous && previous.updatedAt > session.updatedAt
+    ? previous
+    : session;
+}
+function updateSession(queryClient: QueryClient, session: TerminalSession) {
+  queryClient.setQueriesData<TerminalSession>(
+    { queryKey: terminalSessionQueryKey(session.id) },
+    (previous) => newestSession(previous, session),
+  );
+}
+export function invalidateTerminals(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({
+    queryKey: allTerminalsQueryKeyPrefix(),
+  });
+}
+
 export function applyTerminalSessionUpsert({
   queryClient,
   session,
 }: TerminalSessionCacheArgs): void {
+  updateSession(queryClient, session);
   for (const scope of terminalScopesForSession(session)) {
     queryClient.setQueryData<TerminalListResponse>(
       terminalsQueryKey(scope),
@@ -95,6 +117,9 @@ export function applyTerminalSessionMissing({
   queryClient: QueryClient;
   terminalId: string;
 }): void {
+  void queryClient.resetQueries({
+    queryKey: terminalSessionQueryKey(terminalId),
+  });
   queryClient.setQueriesData<TerminalListResponse>(
     { queryKey: allTerminalsQueryKeyPrefix() },
     (current) => removeTerminalSession(current, terminalId),
@@ -109,6 +134,7 @@ export function applyTerminalSessionClose({
   session,
   terminalId,
 }: CloseTerminalSessionCacheArgs): void {
+  updateSession(queryClient, session);
   for (const scope of terminalScopesForSession(session)) {
     queryClient.setQueryData<TerminalListResponse>(
       terminalsQueryKey(scope),

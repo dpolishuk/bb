@@ -1,4 +1,4 @@
-import { experimental_hostToolchain as hostToolchain } from "@get-bb/plugin-sdk/process";
+import { hostToolchain } from "@get-bb/plugin/process";
 import { constants } from "node:fs";
 import {
   access,
@@ -16,7 +16,7 @@ import { outputSchema, type RunOutput } from "./contracts.js";
 import { createPreview, type PreviewSource } from "./preview.js";
 import { execute, OutputLimitError, supervise } from "./process.js";
 import type { ResolvedRuntime } from "./runtime-pin.js";
-import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk/host";
+import { sliceUtf16Head } from "@get-bb/plugin";
 
 const frameSchema = z.discriminatedUnion("type", [
   z.object({
@@ -248,6 +248,7 @@ export async function createRuntime(args: {
             `--user-data-dir=${profile}`,
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-features=MacAppCodeSignClone",
             "--window-size=1280,720",
             "about:blank",
           ],

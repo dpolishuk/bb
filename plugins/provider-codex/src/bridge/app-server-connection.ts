@@ -1,12 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
-  experimental_killPortableProcess,
-  experimental_readBoundedLines,
-  experimental_recordProviderChildIo,
-  experimental_serializeJsonRpcLine,
-  experimental_spawnPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  BRIDGE_JSON_RPC_ERRORS,
+  killPortableProcess,
+  readBoundedLines,
+  recordProviderChildIo,
+  serializeJsonRpcLine,
+  spawnPortableProcess,
+} from "@get-bb/plugin/provider-bridge";
 import type { z } from "zod";
 
 const STDERR_TAIL_MAX_CHUNKS = 40;
@@ -30,6 +31,15 @@ export interface CodexAppServerExitInfo {
   signal: NodeJS.Signals | null;
   stderrTail: string;
   spawnFailed: boolean;
+}
+
+export class CodexAppServerTimeoutError extends Error {
+  readonly code = BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT;
+
+  constructor(method: string, timeoutMs: number) {
+    super(`codex app-server did not answer ${method} within ${timeoutMs}ms`);
+    this.name = "CodexAppServerTimeoutError";
+  }
 }
 
 interface CreateCodexAppServerConnectionOptions {
@@ -123,14 +133,14 @@ function isClosedChildStdinError(error: Error): boolean {
 export function createCodexAppServerConnection(
   options: CreateCodexAppServerConnectionOptions,
 ): CodexAppServerConnection {
-  const child: ChildProcess = experimental_spawnPortableProcess({
+  const child: ChildProcess = spawnPortableProcess({
     command: options.command,
     args: options.args,
     cwd: options.cwd,
     env: options.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  experimental_recordProviderChildIo(child, {
+  recordProviderChildIo(child, {
     threadId: options.recordThreadId,
   });
 
@@ -175,13 +185,13 @@ export function createCodexAppServerConnection(
     killStarted = true;
     const termination = setTimeout(() => {
       if (!finalized && exitStatus === null) {
-        experimental_killPortableProcess(child, "SIGTERM");
+        killPortableProcess(child, "SIGTERM");
       }
     }, TERMINATE_ESCALATION_MS);
     termination.unref?.();
     const escalation = setTimeout(() => {
       if (!finalized) {
-        experimental_killPortableProcess(child, "SIGKILL");
+        killPortableProcess(child, "SIGKILL");
       }
     }, KILL_ESCALATION_MS);
     escalation.unref?.();
@@ -206,7 +216,7 @@ export function createCodexAppServerConnection(
     stdinFailure = new CodexAppServerExitedError(`codex app-server ${detail}`);
     pushStderrChunk(detail);
     killStarted = true;
-    experimental_killPortableProcess(child, "SIGKILL");
+    killPortableProcess(child, "SIGKILL");
   }
 
   function writeLine(message: object): void {
@@ -220,7 +230,7 @@ export function createCodexAppServerConnection(
       }
       return;
     }
-    stdin.write(`${experimental_serializeJsonRpcLine(message)}\n`);
+    stdin.write(`${serializeJsonRpcLine(message)}\n`);
   }
 
   function finalizeExit(status: {
@@ -321,7 +331,7 @@ export function createCodexAppServerConnection(
   }
 
   if (child.stdout) {
-    experimental_readBoundedLines({
+    readBoundedLines({
       input: child.stdout,
       onLine: handleStdoutLine,
       onOverflow(bytes) {
@@ -405,11 +415,7 @@ export function createCodexAppServerConnection(
         if (timeoutMs !== undefined) {
           entry.timeout = setTimeout(() => {
             pending.delete(id);
-            reject(
-              new Error(
-                `codex app-server did not answer ${method} within ${timeoutMs}ms`,
-              ),
-            );
+            reject(new CodexAppServerTimeoutError(method, timeoutMs));
           }, timeoutMs);
           entry.timeout.unref?.();
         }

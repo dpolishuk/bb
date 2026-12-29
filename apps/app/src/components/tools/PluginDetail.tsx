@@ -1,4 +1,7 @@
+import { requiredPluginReason } from "@bb/domain";
+import { PluginEnabledSwitch } from "@/components/plugin/PluginEnabledSwitch";
 import { PluginNameTag } from "@/components/plugin/management/PluginNameTag";
+import { PluginDetailLoading } from "@/components/plugin/PluginDetailLoading";
 import { splitPluginDisplayName } from "@bb/domain/plugin-display-name";
 import { PluginCardAuthorAvatar } from "@/components/plugin/management/PluginCard";
 import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@bb/server-contract";
@@ -15,7 +18,6 @@ import {
   ResourceOverflowMenu,
   type ResourceOverflowMenuItem,
 } from "@bb/shared-ui/resource-list";
-import { Switch } from "@bb/shared-ui/switch";
 import {
   Tooltip,
   TooltipContent,
@@ -24,11 +26,16 @@ import {
 } from "@bb/shared-ui/tooltip";
 import { formatHomePathForDisplay } from "@bb/shared-ui/lib/utils";
 import { Icon } from "@bb/shared-ui/icon";
-import { useNavigate } from "react-router-dom";
+import { Button } from "@bb/shared-ui/button";
 import {
-  pluginHasUpdateSurfaces,
-  reviewableRangeUpgrade,
-} from "@/components/plugin/management/plugin-status";
+  formatPluginCrash,
+  getPluginCrashes,
+  subscribePluginCrashes,
+  type PluginCrash,
+} from "@/lib/plugin-crash-log";
+import { useNavigate } from "react-router-dom";
+import { pluginHasUpdateSurfaces } from "@bb/server-contract";
+import { reviewableRangeUpgrade } from "@/components/plugin/management/plugin-status";
 import {
   PluginDetailReleaseControl,
   PluginDetailReleaseStatus,
@@ -66,15 +73,16 @@ import {
   PluginSchedules,
   PluginServices,
 } from "@/components/tools/PluginCapabilities";
+import { PluginProvidedServices } from "@/components/tools/PluginProvidedServices";
 import {
   PluginBannerBar,
   PluginBannerOpenButton,
 } from "@/components/tools/plugin-detail-banner";
+import { type PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import {
   usePluginSource,
   usePluginUpdateCheck,
-  type PluginCatalogSearchEntry,
-} from "@/hooks/queries/plugin-catalog-queries";
+} from "@/hooks/queries/plugin-management-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 import {
   getPluginFrontendDiagnostics,
@@ -83,7 +91,7 @@ import {
 } from "@/lib/plugin-frontend";
 import { usePluginSlotKind } from "@/lib/plugin-slots";
 import { copyToClipboardWithToast, useClipboardCopy } from "@/lib/clipboard";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 import {
   isOfficialPlugin,
   OFFICIAL_PLUGIN_MARKETPLACE,
@@ -409,6 +417,21 @@ export function pluginFrontendDiagnosticRequiresFailureBanner(
   return diagnostic?.status === "failed";
 }
 
+function CopyPluginCrashButton({ crash }: { crash: PluginCrash }) {
+  const { copied, copy } = useClipboardCopy({ text: formatPluginCrash(crash) });
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="h-7 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+      onClick={() => void copy()}
+    >
+      {copied ? "Copied" : "Copy details"}
+    </Button>
+  );
+}
+
 export function PluginDetailBanners({
   plugin,
   configurationPath,
@@ -428,6 +451,11 @@ export function PluginDetailBanners({
     getPluginFrontendDiagnostics,
   );
   const frontendDiagnostic = frontendDiagnostics.get(plugin.id);
+  const crash = useSyncExternalStore(
+    subscribePluginCrashes,
+    getPluginCrashes,
+    getPluginCrashes,
+  ).find((candidate) => candidate.pluginId === plugin.id);
   const banner = pluginHealthBannerState(plugin, frontendDiagnostic);
   const publishedListing = catalogEntries.find(
     (entry) =>
@@ -446,6 +474,23 @@ export function PluginDetailBanners({
           plugin={banner.plugin}
           configurationPath={configurationPath}
           runtimeStatus={pluginRuntimeStatusPresentation(banner.plugin)}
+        />
+      )}
+      {frontendDiagnostic?.status !== "waiting" ||
+      (plugin.status === "degraded" &&
+        plugin.context?.state === "waiting") ? null : (
+        <PluginBannerBar
+          tone="muted"
+          icon="Info"
+          title={`Its UI is off. ${frontendDiagnostic.detail}`}
+        />
+      )}
+      {crash === undefined ? null : (
+        <PluginBannerBar
+          tone="warning"
+          icon="AlertTriangle"
+          title={`Part of its UI crashed on ${new Date(crash.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}`}
+          action={<CopyPluginCrashButton crash={crash} />}
         />
       )}
       {otherListings.length === 0 ? null : (
@@ -514,14 +559,7 @@ export function PluginDetail({
     enabled: plugin !== null && pluginHasUpdateSurfaces(plugin),
   });
   if (isLoading) {
-    return (
-      <ResourceListState
-        state="loading"
-        message="Loading plugins"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
+    return <PluginDetailLoading />;
   }
 
   if (plugin === null) {
@@ -587,7 +625,8 @@ export function PluginDetail({
       disabled: pending || plugin.provenance === "builtin",
       disabledReason:
         plugin.provenance === "builtin"
-          ? "Included with BB; disable this plugin instead."
+          ? (requiredPluginReason(plugin) ??
+            "Included with BB; disable this plugin instead.")
           : undefined,
       onSelect: () => onDelete(plugin),
     },
@@ -630,11 +669,12 @@ export function PluginDetail({
         ) : undefined
       }
       lifecycleControl={
-        <Switch
-          checked={plugin.enabled}
-          disabled={pending}
-          aria-label={`${plugin.enabled ? "Disable" : "Enable"} ${pluginName}`}
-          onCheckedChange={() => onToggle(plugin)}
+        <PluginEnabledSwitch
+          plugin={plugin}
+          enabled={plugin.enabled}
+          pending={pending}
+          label={pluginName}
+          onChange={() => onToggle(plugin)}
         />
       }
       overflowMenu={
@@ -707,6 +747,7 @@ export function PluginDetail({
           ) : null}
         </ResourceDetailReleaseSection>
         <PluginIncludes plugin={plugin} configurationPath={configurationPath} />
+        <PluginProvidedServices plugin={plugin} />
         {plugin.services.length > 0 ? (
           <ResourceActivitySection label="Background services">
             <PluginServices plugin={plugin} />

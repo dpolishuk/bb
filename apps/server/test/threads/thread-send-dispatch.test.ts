@@ -50,7 +50,11 @@ import { applyThreadSessionOptionPatch } from "../../src/services/threads/thread
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
 import { compactThreadContext } from "../../src/services/threads/dispatch-attempt.js";
-import { recoverThreadLifecyclesAfterRestart } from "../../src/services/threads/thread-lifecycle.js";
+import {
+  recoverThreadLifecyclesAfterRestart,
+  UNREAD_STEER_DEADLINE_MS,
+} from "../../src/services/threads/thread-lifecycle.js";
+import { runPeriodicSweeps } from "../../src/services/system/periodic-sweeps.js";
 import {
   internalAuthHeaders,
   listQueuedThreadCommands,
@@ -318,6 +322,7 @@ describe("user message telemetry", () => {
       });
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -358,6 +363,7 @@ describe("user message telemetry", () => {
       });
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -396,6 +402,7 @@ describe("user message telemetry", () => {
       });
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -442,6 +449,7 @@ describe("active thread admission before host readiness", () => {
 
         await expect(
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             thread: snapshot === "stale" ? thread : current,
             payload: { input: textInput("begin another turn"), mode: "start" },
           }),
@@ -478,6 +486,7 @@ describe("active thread admission before host readiness", () => {
 
       await expect(
         acceptThreadSendRequest(harness.deps, {
+          senderUserId: null,
           thread,
           payload: {
             input: textInput("follow up later"),
@@ -508,6 +517,7 @@ describe("startup queue waits", () => {
       ]) {
         await expect(
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             payload: {
               input: textInput(text),
               mode: "steer-if-active",
@@ -553,6 +563,7 @@ describe("startup queue waits", () => {
           target: {
             mode: "auto",
             expectedTurnId: "turn-send-dispatch-69",
+            interrupt: true,
           },
         },
         {
@@ -560,6 +571,7 @@ describe("startup queue waits", () => {
           target: {
             mode: "auto",
             expectedTurnId: "turn-send-dispatch-69",
+            interrupt: true,
           },
         },
       ]);
@@ -625,7 +637,7 @@ describe("startup queue waits", () => {
       ).toEqual([
         expect.objectContaining({
           input: textInput("follow-up after startup settled"),
-          target: { mode: "auto", expectedTurnId: null },
+          target: { mode: "auto", expectedTurnId: null, interrupt: true },
         }),
       ]);
     });
@@ -653,6 +665,7 @@ describe("startup queue waits", () => {
 
         await expect(
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             payload: {
               input: textInput(`follow-up after ${operation}`),
               mode: "steer",
@@ -704,6 +717,7 @@ describe("startup queue waits", () => {
 
         await expect(
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             payload: {
               input: textInput(`scheduled send racing ${operation}`),
               mode: "auto",
@@ -747,6 +761,7 @@ describe("startup queue waits", () => {
 
       await expect(
         acceptThreadSendRequest(harness.deps, {
+          senderUserId: null,
           payload: {
             input: textInput("do not strand this steer"),
             mode: "steer",
@@ -785,6 +800,7 @@ describe("startup queue waits", () => {
       });
 
       const sent = await acceptThreadSendRequest(harness.deps, {
+        senderUserId: null,
         payload: {
           input,
           mode: "steer-if-active",
@@ -805,7 +821,7 @@ describe("startup queue waits", () => {
       ).toEqual([
         expect.objectContaining({
           input,
-          target: { mode: "auto", expectedTurnId: null },
+          target: { mode: "auto", expectedTurnId: null, interrupt: true },
         }),
       ]);
       expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
@@ -907,6 +923,7 @@ describe("startup queue waits", () => {
 
       await expect(
         acceptThreadSendRequest(harness.deps, {
+          senderUserId: null,
           payload: {
             input,
             mode: "steer",
@@ -923,6 +940,7 @@ describe("startup queue waits", () => {
       });
       await expect(
         acceptThreadSendRequest(harness.deps, {
+          senderUserId: null,
           payload: {
             input: secondInput,
             mode: "auto",
@@ -1003,11 +1021,19 @@ describe("startup queue waits", () => {
       ).toEqual([
         expect.objectContaining({
           inputGroups: [pluginInput, input],
-          target: { mode: "auto", expectedTurnId: "turn-ready" },
+          target: {
+            mode: "auto",
+            expectedTurnId: "turn-ready",
+            interrupt: true,
+          },
         }),
         expect.objectContaining({
           input: secondInput,
-          target: { mode: "auto", expectedTurnId: "turn-ready" },
+          target: {
+            mode: "auto",
+            expectedTurnId: "turn-ready",
+            interrupt: true,
+          },
         }),
       ]);
       expect(
@@ -1021,6 +1047,7 @@ describe("startup queue waits", () => {
 
       vi.spyOn(threadEvents, "getActiveTurnId").mockReturnValueOnce(null);
       const sent = await acceptThreadSendRequest(harness.deps, {
+        senderUserId: null,
         payload: {
           input: textInput("send after the wake scan"),
           mode: "steer",
@@ -1111,6 +1138,7 @@ describe("startup queue waits", () => {
           target: {
             mode: "auto",
             expectedTurnId: "turn-system-notice-ready",
+            interrupt: false,
           },
         }),
       ]);
@@ -1136,7 +1164,11 @@ describe("startup queue waits", () => {
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id)[1],
       ).toMatchObject({
-        target: { mode: "auto", expectedTurnId: "turn-system-notice-ready" },
+        target: {
+          mode: "auto",
+          expectedTurnId: "turn-system-notice-ready",
+          interrupt: false,
+        },
       });
     });
   });
@@ -1171,6 +1203,7 @@ describe("startup queue waits", () => {
       expect(interaction).toMatchObject({ turnId: null, status: "pending" });
 
       const sent = await acceptThreadSendRequest(harness.deps, {
+        senderUserId: null,
         payload: {
           input: textInput("carry on without waiting for the card"),
           mode: "auto",
@@ -1244,6 +1277,7 @@ describe("turn submit failure settlement", () => {
       if (!activeThread) throw new Error("Expected an active thread");
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -1301,6 +1335,7 @@ describe("turn submit failure settlement", () => {
       if (!activeThread) throw new Error("Expected an active thread");
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -1366,6 +1401,7 @@ describe("turn submit failure settlement", () => {
       if (!activeThread) throw new Error("Expected an active thread");
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -1447,6 +1483,7 @@ describe("unconfirmed steers", () => {
     const activeThread = getThread(harness.db, fixture.thread.id);
     if (!activeThread) throw new Error("Expected an active thread");
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
       originPluginId: null,
       environment: fixture.environment,
       payload: {
@@ -1557,6 +1594,7 @@ describe("unconfirmed turn starts", () => {
   async function startTurnOnIdleThread(harness: TestAppHarness, value: number) {
     const fixture = seedProviderThreadFixture({ harness, value });
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
       originPluginId: null,
       environment: fixture.environment,
       payload: {
@@ -1688,6 +1726,7 @@ describe("idle cold-start activation", () => {
       });
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -1770,6 +1809,7 @@ describe("idle cold-start activation", () => {
       }
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment: targetEnvironment,
         payload: {
@@ -1846,6 +1886,7 @@ describe("session option selection dispatch", () => {
     });
     choose(thread);
     const queued = await createQueuedMessageForThread(harness.deps, {
+      senderUserId: null,
       thread,
       payload: { input: textInput("next turn") },
     });
@@ -1906,6 +1947,7 @@ describe("service tier execution lifecycle", () => {
         serviceTier: "fast",
       });
       const queued = await createQueuedMessageForThread(harness.deps, {
+        senderUserId: null,
         thread,
         payload: { input: textInput("queued fast turn"), serviceTier: "fast" },
       });
@@ -1953,6 +1995,7 @@ describe("service tier execution lifecycle", () => {
         });
         await expect(
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             thread,
             payload: {
               input: textInput("change tier"),
@@ -1989,6 +2032,7 @@ describe("service tier execution lifecycle", () => {
           serviceTier: "fast",
         });
         const older = await createQueuedMessageForThread(harness.deps, {
+          senderUserId: null,
           thread,
           payload: {
             input: textInput("older standard turn"),
@@ -1996,6 +2040,7 @@ describe("service tier execution lifecycle", () => {
           },
         });
         const newer = await createQueuedMessageForThread(harness.deps, {
+          senderUserId: null,
           thread,
           payload: { input: textInput("newer fast turn"), serviceTier: "fast" },
         });
@@ -2090,6 +2135,7 @@ describe("service tier execution lifecycle", () => {
         serviceTier: "fast",
       });
       const result = await acceptThreadSendRequest(harness.deps, {
+        senderUserId: null,
         thread,
         payload: {
           input: textInput("wait for standard"),
@@ -2118,12 +2164,14 @@ describe("service tier execution lifecycle", () => {
         serviceTier: "fast",
       });
       const queued = await createQueuedMessageForThread(harness.deps, {
+        senderUserId: null,
         thread,
         payload: { input: textInput("standard turn"), serviceTier: "default" },
       });
       archiveThread(harness.db, harness.hub, thread.id);
       await expect(
         acceptThreadSendRequest(harness.deps, {
+          senderUserId: null,
           thread,
           payload: {
             input: textInput("rejected"),
@@ -2159,6 +2207,7 @@ describe("concurrent idle dispatch regression", () => {
       const results = await Promise.allSettled(
         Array.from({ length: 4 }, (_, index) =>
           acceptThreadSendRequest(harness.deps, {
+            senderUserId: null,
             thread,
             payload: {
               input: textInput(`concurrent message ${index}`),
@@ -2191,6 +2240,7 @@ describe("competing turn refusals", () => {
     fixture: IdleThreadFixture,
   ) {
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
       originPluginId: null,
       environment: fixture.environment,
       payload: {
@@ -2308,6 +2358,7 @@ describe("competing turn refusals", () => {
     args: { input: PromptInput[]; mode: SendMessageRequest["mode"] },
   ): Promise<void> {
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
       originPluginId: null,
       environment: fixture.environment,
       payload: {
@@ -2325,7 +2376,7 @@ describe("competing turn refusals", () => {
 
   const sendsFromIdle: {
     name: string;
-    joins: boolean;
+    joins: false | { interrupt: boolean };
     start: (
       harness: TestAppHarness,
       fixture: IdleThreadFixture,
@@ -2333,7 +2384,7 @@ describe("competing turn refusals", () => {
   }[] = [
     {
       name: "an auto send",
-      joins: true,
+      joins: { interrupt: true },
       start: (harness, fixture) =>
         sendFromIdle(harness, fixture, {
           input: textInput("auto"),
@@ -2342,7 +2393,7 @@ describe("competing turn refusals", () => {
     },
     {
       name: "a steer",
-      joins: true,
+      joins: { interrupt: true },
       start: (harness, fixture) =>
         sendFromIdle(harness, fixture, {
           input: textInput("steer"),
@@ -2351,11 +2402,20 @@ describe("competing turn refusals", () => {
     },
     {
       name: "a steer-if-active send",
-      joins: true,
+      joins: { interrupt: true },
       start: (harness, fixture) =>
         sendFromIdle(harness, fixture, {
           input: textInput("steer if active"),
           mode: "steer-if-active",
+        }),
+    },
+    {
+      name: "a steer-if-supported send",
+      joins: { interrupt: false },
+      start: (harness, fixture) =>
+        sendFromIdle(harness, fixture, {
+          input: textInput("steer if supported"),
+          mode: "steer-if-supported",
         }),
     },
     {
@@ -2369,7 +2429,7 @@ describe("competing turn refusals", () => {
     },
     {
       name: "a queue-if-active send",
-      joins: true,
+      joins: { interrupt: true },
       start: (harness, fixture) =>
         sendFromIdle(harness, fixture, {
           input: textInput("queue if active"),
@@ -2416,7 +2476,7 @@ describe("competing turn refusals", () => {
       name: "manual compaction",
       joins: false,
       start: (harness, fixture) =>
-        compactThreadContext(harness.deps, fixture.thread),
+        compactThreadContext(harness.deps, fixture.thread, null),
     },
     {
       name: "a retry of a failed turn",
@@ -2436,7 +2496,7 @@ describe("competing turn refusals", () => {
     },
     {
       name: "a queued message the queue drains",
-      joins: true,
+      joins: { interrupt: true },
       start: async (harness, fixture) => {
         seedQueuedMessage(harness.deps, {
           threadId: fixture.thread.id,
@@ -2472,10 +2532,11 @@ describe("competing turn refusals", () => {
         if (queued.command.type !== "turn.submit") {
           throw new Error("Expected a turn.submit command");
         }
-        if (entry.joins) {
+        if (entry.joins !== false) {
           expect(queued.command.target).toEqual({
             mode: "auto",
             expectedTurnId: null,
+            interrupt: entry.joins.interrupt,
           });
           return;
         }
@@ -2597,6 +2658,7 @@ describe("turn held open for background work", () => {
     text: string,
   ) {
     return acceptThreadSendRequest(harness.deps, {
+      senderUserId: null,
       payload: {
         input: textInput(text),
         mode: "queue-if-active",
@@ -2650,7 +2712,11 @@ describe("turn held open for background work", () => {
         ).toEqual([
           expect.objectContaining({
             input: textInput("while working"),
-            target: { mode: "auto", expectedTurnId: "turn-held" },
+            target: {
+              mode: "auto",
+              expectedTurnId: "turn-held",
+              interrupt: true,
+            },
           }),
         ]);
       });
@@ -2671,7 +2737,7 @@ describe("turn held open for background work", () => {
         listQueuedThreadCommands(harness, "turn.submit", thread.id).at(-1),
       ).toMatchObject({
         input: textInput("while only agents run"),
-        target: { mode: "steer", expectedTurnId: "turn-held" },
+        target: { mode: "steer", expectedTurnId: "turn-held", interrupt: true },
       });
 
       await postTurnEvents(harness, {
@@ -2720,6 +2786,7 @@ describe("turn held open for background work", () => {
       idleWake.mockRestore();
 
       const queued = await createQueuedMessageForThread(harness.deps, {
+        senderUserId: null,
         thread,
         payload: { input: textInput("queued while held") },
       });
@@ -2730,7 +2797,11 @@ describe("turn held open for background work", () => {
         ).toEqual([
           expect.objectContaining({
             input: textInput("queued while held"),
-            target: { mode: "auto", expectedTurnId: "turn-held" },
+            target: {
+              mode: "auto",
+              expectedTurnId: "turn-held",
+              interrupt: true,
+            },
           }),
         ]);
       });
@@ -2805,11 +2876,12 @@ describe("a turn request in flight when a turn ends", () => {
     harness: TestAppHarness,
     threadId: string,
     text: string,
-    mode: "auto" | "steer",
+    mode: "auto" | "steer" | "steer-if-supported",
   ) {
     const thread = getThread(harness.db, threadId);
     if (!thread) throw new Error("Expected the thread");
     return acceptThreadSendRequest(harness.deps, {
+      senderUserId: null,
       payload: {
         input: textInput(text),
         mode,
@@ -2957,6 +3029,149 @@ describe("a turn request in flight when a turn ends", () => {
     });
   }
 
+  async function steerAnsweredAfterItsTurnEnded(
+    harness: TestAppHarness,
+    value: number,
+  ) {
+    const { daemon, threadId } = activeThreadWithTurn(harness, value);
+    await send(harness, threadId, "steer A", "steer");
+    const steer = await heldSubmit(harness, threadId, "steer A");
+    await completeTurn(harness, daemon);
+    await reportQueuedCommandSuccess(harness, steer.queued, {
+      trace: { spans: [] },
+    });
+    await vi.waitFor(() => {
+      expect(getThread(harness.db, threadId)?.status).toBe("idle");
+    });
+    return { daemon, steer, threadId };
+  }
+
+  async function sweepUnreadSteers(harness: TestAppHarness, now: number) {
+    vi.useFakeTimers({ now, toFake: ["Date"] });
+    try {
+      await runPeriodicSweeps({
+        ...harness.deps,
+        pluginSchedules: harness.pluginService,
+        plugins: harness.pluginService,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("sends a steer again when the agent answered it after the turn ended and never read it", async () => {
+    await withTestHarness(async (harness) => {
+      const { steer, threadId } = await steerAnsweredAfterItsTurnEnded(
+        harness,
+        121,
+      );
+
+      await sweepUnreadSteers(
+        harness,
+        Date.now() + UNREAD_STEER_DEADLINE_MS / 2,
+      );
+      expect(deliveryOutcomes(harness, threadId)).toEqual([
+        { input: textInput("steer A"), outcomes: [] },
+      ]);
+
+      await sweepUnreadSteers(
+        harness,
+        Date.now() + UNREAD_STEER_DEADLINE_MS * 2,
+      );
+      await vi.waitFor(() => {
+        expect(
+          listQueuedThreadCommands(harness, "turn.submit", threadId).filter(
+            (command) =>
+              command.type === "turn.submit" &&
+              command.requestId !== steer.command.requestId,
+          ),
+        ).toEqual([expect.objectContaining({ input: textInput("steer A") })]);
+      });
+      expect(deliveryOutcomes(harness, threadId)[0]).toEqual({
+        input: textInput("steer A"),
+        outcomes: ["rejected:returned_to_queue"],
+      });
+    });
+  });
+
+  it("delivers steers a failed turn never read in the next turn, whatever starts it", async () => {
+    await withTestHarness(async (harness) => {
+      const { daemon, threadId } = activeThreadWithTurn(harness, 123);
+      await send(harness, threadId, "steer A", "steer");
+      const first = await heldSubmit(harness, threadId, "steer A");
+      await reportQueuedCommandSuccess(harness, first.queued, {
+        trace: { spans: [] },
+      });
+      daemon.activeTurnId = null;
+      await postProviderEvents(harness, daemon.sessionId, [
+        {
+          type: "turn/completed",
+          threadId,
+          providerThreadId: daemon.providerThreadId,
+          scope: turnScope("turn-1"),
+          status: "failed",
+          error: { message: "The agent process exited" },
+        },
+      ]);
+      await vi.waitFor(() => {
+        expect(getThread(harness.db, threadId)?.status).toBe("error");
+        expect(listQueuedThreadMessages(harness.db, threadId)).toHaveLength(1);
+      });
+
+      await send(harness, threadId, "send B", "auto");
+      const next = await heldSubmit(harness, threadId, "send B");
+      await deliverLikeDaemon(harness, daemon, next);
+
+      await vi.waitFor(() => {
+        expect(
+          listQueuedThreadCommands(harness, "turn.submit", threadId).filter(
+            (command) =>
+              command.type === "turn.submit" &&
+              command.requestId !== first.command.requestId &&
+              JSON.stringify(command.input).includes("steer A"),
+          ),
+        ).toEqual([
+          expect.objectContaining({
+            target: expect.objectContaining({ expectedTurnId: "turn-2" }),
+          }),
+        ]);
+      });
+      expect(listQueuedThreadMessages(harness.db, threadId)).toEqual([]);
+    });
+  });
+
+  it("does not send a steer again when the agent reads it in the turn after the one it aimed at", async () => {
+    await withTestHarness(async (harness) => {
+      const { daemon, steer, threadId } = await steerAnsweredAfterItsTurnEnded(
+        harness,
+        122,
+      );
+      daemon.startedTurns += 1;
+      daemon.activeTurnId = "turn-2";
+      await postProviderEvents(harness, daemon.sessionId, [
+        {
+          type: "turn/started",
+          threadId,
+          providerThreadId: daemon.providerThreadId,
+          scope: turnScope("turn-2"),
+        },
+      ]);
+      await acceptInto(harness, daemon, steer.command.requestId);
+      await completeTurn(harness, daemon);
+      await settleIdle(harness, threadId);
+
+      await sweepUnreadSteers(
+        harness,
+        Date.now() + UNREAD_STEER_DEADLINE_MS * 2,
+      );
+
+      expect(deliveryOutcomes(harness, threadId)).toEqual([
+        { input: textInput("steer A"), outcomes: ["accepted"] },
+      ]);
+      expect(listQueuedThreadMessages(harness.db, threadId)).toEqual([]);
+    });
+  });
+
   it.each(["auto", "steer"] as const)(
     "continues with the turn the daemon starts from a %s steer and steers the next send into it",
     async (mode) => {
@@ -2983,8 +3198,30 @@ describe("a turn request in flight when a turn ends", () => {
         expect(next.command.target).toEqual({
           mode: "auto",
           expectedTurnId: "turn-2",
+          interrupt: true,
         });
         expect(daemon.startedTurns).toBe(2);
+      });
+    },
+  );
+
+  it.each([
+    ["steer", true],
+    ["auto", true],
+    ["steer-if-supported", false],
+  ] as const)(
+    "tells the daemon whether a %s send into the running turn may interrupt it",
+    async (mode, interrupt) => {
+      await withTestHarness(async (harness) => {
+        const { threadId } = activeThreadWithTurn(harness, 103);
+        await send(harness, threadId, "join the turn", mode);
+        const steer = await heldSubmit(harness, threadId, "join the turn");
+
+        expect(steer.command.target).toEqual({
+          mode: mode === "steer" ? "steer" : "auto",
+          expectedTurnId: "turn-1",
+          interrupt,
+        });
       });
     },
   );
@@ -3084,6 +3321,7 @@ describe("a turn request in flight when a turn ends", () => {
       expect(next.command.target).toEqual({
         mode: "auto",
         expectedTurnId: null,
+        interrupt: true,
       });
       await deliverLikeDaemon(harness, daemon, next);
       await completeTurn(harness, daemon);
@@ -3112,7 +3350,7 @@ describe("a turn request in flight when a turn ends", () => {
       const redelivered = await heldSubmit(harness, threadId, "steer A");
       expect(redelivered.command).toMatchObject({
         requestId: steer.command.requestId,
-        target: { mode: "auto", expectedTurnId: null },
+        target: { mode: "auto", expectedTurnId: null, interrupt: true },
       });
       expect(getThread(harness.db, threadId)?.status).toBe("active");
       await deliverLikeDaemon(harness, daemon, redelivered);
@@ -3120,6 +3358,7 @@ describe("a turn request in flight when a turn ends", () => {
       expect(next.command.target).toEqual({
         mode: "auto",
         expectedTurnId: "turn-2",
+        interrupt: true,
       });
       await deliverLikeDaemon(harness, daemon, next);
       await completeTurn(harness, daemon);
@@ -3149,6 +3388,7 @@ describe("a turn request in flight when a turn ends", () => {
       expect(next.command.target).toEqual({
         mode: "auto",
         expectedTurnId: null,
+        interrupt: true,
       });
       await deliverLikeDaemon(harness, daemon, next);
       await completeTurn(harness, daemon);
@@ -3172,6 +3412,7 @@ describe("a turn request in flight when a turn ends", () => {
       expect(start.command.target).toEqual({
         mode: "auto",
         expectedTurnId: null,
+        interrupt: true,
       });
 
       await runProviderInitiatedTurn(harness, daemon);
@@ -3182,6 +3423,7 @@ describe("a turn request in flight when a turn ends", () => {
       expect(next.command.target).toEqual({
         mode: "auto",
         expectedTurnId: "turn-2",
+        interrupt: true,
       });
       await deliverLikeDaemon(harness, daemon, next);
       await completeTurn(harness, daemon);

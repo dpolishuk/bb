@@ -1,23 +1,34 @@
 import { randomUUID } from "node:crypto";
 import {
-  PluginCliError,
+  Background,
+  Cli,
+  People,
+  Server,
+  Storage,
+  Threads,
+  type Person,
+} from "@get-bb/plugin";
+import {
+  CliError,
   cliCommand,
   defineCli,
-  type BbPluginApi,
-} from "@get-bb/plugin-sdk";
+  definePlugin,
+  type ServerContext,
+  type SettingDescriptors,
+} from "@get-bb/plugin/server";
 import { z } from "zod";
 import {
   addPushSubscriptionInputSchema,
-  CLIENT_NOTIFICATION_CHANNEL,
+  Notifications,
   clientChannelSchema,
   DEFAULT_EXPO_PUSH_URL,
   DEVICE_LABEL_MAX_LENGTH,
   EXPO_PUSH_TOKEN_MAX_LENGTH,
   NOTIFICATION_BODY_MAX_LENGTH,
   NOTIFICATION_TITLE_MAX_LENGTH,
-  pushNotificationsRpcContract,
+  Outbound,
   sendNotificationInputSchema,
-  sendNotificationRpcContract,
+  threadLevelTag,
   type ClientNotification,
   type DeliveryChannel,
   type PushSubscriptionSummary,
@@ -25,6 +36,8 @@ import {
 import {
   createNotificationPreferences,
   describeNotificationSource,
+  memberLevels,
+  ownerLevels,
   NOTIFICATION_LEVEL_LABELS,
   notificationLevelSchema,
   ownNotificationLevelSchema,
@@ -36,7 +49,9 @@ import {
   type CreatePushSenderArgs,
   type LastSendOutcome,
 } from "./sender.js";
+import { createFollowers } from "./followers.js";
 import { createPresence } from "./presence.js";
+import { storageOf } from "./scoped.js";
 import { createPushSubscriptionStore } from "./subscriptions.js";
 
 interface PushNotificationsPluginOptions {
@@ -120,123 +135,232 @@ function formatSent(channels: readonly DeliveryChannel[]): string {
   return `Sent to ${channels.join(", ")}`;
 }
 
-function waitForAbort(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", () => resolve(), { once: true });
-  });
-}
+export const provides = [Notifications, Outbound] as const;
+export const inject = [
+  Background,
+  Cli,
+  People,
+  Server,
+  Storage,
+  Threads,
+] as const;
+export const settings = {
+  mobileEnabled: {
+    type: "boolean",
+    live: true,
+    label: "Mobile notifications",
+    description: "Send push messages to your registered phones and tablets.",
+    default: true,
+  },
+  webEnabled: {
+    type: "boolean",
+    live: true,
+    label: "Web notifications",
+    description:
+      "Show system notifications while bb is open in a browser. Each browser needs notification permission.",
+    default: true,
+  },
+  desktopEnabled: {
+    type: "boolean",
+    live: true,
+    label: "Desktop notifications",
+    description:
+      "Show system notifications while the bb desktop app is running.",
+    default: true,
+  },
+  activeDeviceFirst: {
+    type: "boolean",
+    live: true,
+    label: "Notify the device you're using first",
+    description:
+      "While you're using bb on a phone, browser, or the desktop app, that kind of device is notified right away and the others 90 seconds later, only if the thread is still unread.",
+    default: false,
+  },
+  defaultLevel: {
+    type: "select",
+    live: true,
+    label: "Default notifications",
+    description:
+      "For threads you haven't set. Needs input only skips finished turns.",
+    options: [...notificationLevelSchema.options],
+    optionLabels: {
+      all: NOTIFICATION_LEVEL_LABELS.all,
+      "input-only": NOTIFICATION_LEVEL_LABELS["input-only"],
+      muted: NOTIFICATION_LEVEL_LABELS.muted,
+    },
+    default: "all",
+    schema: notificationLevelSchema,
+  },
+  childLevel: {
+    type: "select",
+    live: true,
+    label: "Child thread notifications",
+    description:
+      "For child threads you haven't set. A thread's level also limits its child threads.",
+    options: [...ownNotificationLevelSchema.options],
+    optionLabels: {
+      inherit: NOTIFICATION_LEVEL_LABELS.inherit,
+      all: NOTIFICATION_LEVEL_LABELS.all,
+      "input-only": NOTIFICATION_LEVEL_LABELS["input-only"],
+      muted: NOTIFICATION_LEVEL_LABELS.muted,
+    },
+    default: "input-only",
+    schema: ownNotificationLevelSchema,
+  },
+  expoPushUrl: {
+    type: "string",
+    live: true,
+    label: "Expo push relay URL",
+    description: "The Expo push relay endpoint used for mobile delivery.",
+    default: DEFAULT_EXPO_PUSH_URL,
+    schema: z.string().url(),
+  },
+} satisfies SettingDescriptors;
 
-export function createPushNotificationsPlugin(
+export function createPushNotificationsApply(
   options: PushNotificationsPluginOptions = {},
 ) {
   return async function pushNotificationsPlugin(
-    bb: BbPluginApi,
+    ctx: ServerContext<
+      typeof inject,
+      typeof provides,
+      readonly [],
+      typeof settings
+    >,
   ): Promise<void> {
-    const settings = bb.settings.define({
-      mobileEnabled: {
-        type: "boolean",
-        label: "Mobile notifications",
-        description:
-          "Send push messages to your registered phones and tablets.",
-        default: true,
-      },
-      webEnabled: {
-        type: "boolean",
-        label: "Web notifications",
-        description:
-          "Show system notifications while bb is open in a browser. Each browser needs notification permission.",
-        default: true,
-      },
-      desktopEnabled: {
-        type: "boolean",
-        label: "Desktop notifications",
-        description:
-          "Show system notifications while the bb desktop app is running.",
-        default: true,
-      },
-      activeDeviceFirst: {
-        type: "boolean",
-        label: "Notify the device you're using first",
-        description:
-          "While you're using bb on a phone, browser, or the desktop app, that kind of device is notified right away and the others 90 seconds later, only if the thread is still unread.",
-        default: false,
-      },
-      defaultLevel: {
-        type: "select",
-        label: "Default notifications",
-        description:
-          "For threads you haven't set. Needs input only skips finished turns.",
-        options: [...notificationLevelSchema.options],
-        experimental_optionLabels: {
-          all: NOTIFICATION_LEVEL_LABELS.all,
-          "input-only": NOTIFICATION_LEVEL_LABELS["input-only"],
-          muted: NOTIFICATION_LEVEL_LABELS.muted,
+    function createPushesFor(person: Person) {
+      const storage = person.isOwner
+        ? ctx.storage
+        : storageOf(ctx.storage, person.id);
+      const as = <T>(run: () => Promise<T>): Promise<T> =>
+        person.isOwner ? run() : ctx.people.actAs(person.id, run);
+      const { interactions, relationships } = ctx.threads;
+      const preferences = createNotificationPreferences({
+        levels: person.isOwner
+          ? ownerLevels(ctx.threads)
+          : memberLevels(storage),
+        relationships: {
+          ancestors: ({ threadIds }: { threadIds: readonly string[] }) =>
+            as(() => relationships.ancestors({ threadIds })),
+          descendants: (threadId: string) =>
+            as(() => relationships.descendants(threadId)),
         },
-        default: "all",
-        experimental_schema: notificationLevelSchema,
-      },
-      childLevel: {
-        type: "select",
-        label: "Child thread notifications",
-        description:
-          "For child threads you haven't set. A thread's level also limits its child threads.",
-        options: [...ownNotificationLevelSchema.options],
-        experimental_optionLabels: {
-          inherit: NOTIFICATION_LEVEL_LABELS.inherit,
-          all: NOTIFICATION_LEVEL_LABELS.all,
-          "input-only": NOTIFICATION_LEVEL_LABELS["input-only"],
-          muted: NOTIFICATION_LEVEL_LABELS.muted,
+        getDefaults: async () => {
+          const { defaultLevel, childLevel } = ctx.settings;
+          return {
+            defaultLevel: notificationLevelSchema.parse(defaultLevel),
+            childLevel: ownNotificationLevelSchema.parse(childLevel),
+          };
         },
-        default: "input-only",
-        experimental_schema: ownNotificationLevelSchema,
-      },
-      expoPushUrl: {
-        type: "string",
-        label: "Expo push relay URL",
-        description: "The Expo push relay endpoint used for mobile delivery.",
-        default: DEFAULT_EXPO_PUSH_URL,
-        experimental_schema: z.string().url(),
-      },
-    });
-    const preferences = createNotificationPreferences({
-      bb,
-      getDefaults: async () => {
-        const { defaultLevel, childLevel } = await settings.get();
-        return {
-          defaultLevel: notificationLevelSchema.parse(defaultLevel),
-          childLevel: ownNotificationLevelSchema.parse(childLevel),
-        };
-      },
-      publish: (threadIds) =>
-        bb.rpc.experimental_invalidate(threadIds.map((id) => `thread:${id}`)),
-    });
-    const presence = createPresence(options.now);
-    const subscriptions = createPushSubscriptionStore(bb, {
-      ...(options.now === undefined ? {} : { now: options.now }),
-      ...(options.createId === undefined ? {} : { createId: options.createId }),
-    });
-    const sender = createPushSender({
-      bb,
-      subscriptions,
-      getDeliverySettings: () => settings.get(),
-      presence,
-      getExpoPushUrl: async () => (await settings.get()).expoPushUrl,
-      getNotificationLevel: (thread) => preferences.effectiveLevel(thread),
-      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-      ...(options.coalesceMs === undefined
-        ? {}
-        : { coalesceMs: options.coalesceMs }),
-      ...(options.handoffMs === undefined
-        ? {}
-        : { handoffMs: options.handoffMs }),
-      ...(options.receiptMs === undefined
-        ? {}
-        : { receiptMs: options.receiptMs }),
-      ...(options.now === undefined ? {} : { now: options.now }),
+        publish: (threadIds) =>
+          delivery.refreshTags(threadIds.map(threadLevelTag)),
+      });
+      const presence = createPresence(options.now);
+      const subscriptions = createPushSubscriptionStore(storage, ctx.log, {
+        ...(options.now === undefined ? {} : { now: options.now }),
+        ...(options.createId === undefined
+          ? {}
+          : { createId: options.createId }),
+      });
+      const sender = createPushSender({
+        notify: (message) => as(() => delivery.emit("received", message)),
+        dismiss: (message) => as(() => delivery.emit("dismissed", message)),
+        storage,
+        logger: ctx.log,
+        server: ctx.server,
+        threads: {
+          get: (input) => as(() => ctx.threads.get(input)),
+          interactions: {
+            list: (input) => as(() => interactions.list(input)),
+          },
+        },
+        subscriptions,
+        getDeliverySettings: async () => ({ ...ctx.settings }),
+        presence,
+        getExpoPushUrl: async () => ctx.settings.expoPushUrl,
+        getNotificationLevel: (thread) => preferences.effectiveLevel(thread),
+        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+        ...(options.coalesceMs === undefined
+          ? {}
+          : { coalesceMs: options.coalesceMs }),
+        ...(options.handoffMs === undefined
+          ? {}
+          : { handoffMs: options.handoffMs }),
+        ...(options.receiptMs === undefined
+          ? {}
+          : { receiptMs: options.receiptMs }),
+        ...(options.now === undefined ? {} : { now: options.now }),
+      });
+      return { person, preferences, presence, sender, storage, subscriptions };
+    }
+    type Pushes = ReturnType<typeof createPushesFor>;
+
+    const owner = (await ctx.people.list()).find(({ isOwner }) => isOwner);
+    if (owner === undefined) throw new Error("This bb has no owner");
+    const ownerPushes = createPushesFor(owner);
+    const others = new Map<string, Pushes>();
+    let running = false;
+
+    async function followPeople(): Promise<void> {
+      const people = await ctx.people.list({ removed: true });
+      const present = new Set(
+        (await ctx.people.list()).map((person) => person.id),
+      );
+      for (const person of people) {
+        if (person.isOwner) continue;
+        const known = others.get(person.id);
+        if (present.has(person.id)) {
+          if (known !== undefined) continue;
+          const pushes = createPushesFor(person);
+          others.set(person.id, pushes);
+          if (running) await pushes.sender.start();
+        } else if (known !== undefined) {
+          others.delete(person.id);
+          await known.sender.stop();
+          for (const key of await known.storage.kv.list())
+            await known.storage.kv.delete(key);
+        }
+      }
+    }
+    let following = followPeople();
+    await following;
+
+    const everyone = () => [ownerPushes, ...others.values()];
+    const followers = createFollowers({
+      kv: ctx.storage.kv,
+      threads: ctx.threads,
+      owner: () => owner,
     });
 
+    async function mine(): Promise<Pushes> {
+      const me = await ctx.people.me();
+      if (me === null || me.isOwner) return ownerPushes;
+      await following;
+      const pushes = others.get(me.id);
+      if (pushes === undefined) throw new Error("This person isn't here");
+      return pushes;
+    }
+
+    function tell(threadId: string, run: (pushes: Pushes) => void): void {
+      if (others.size === 0) return run(ownerPushes);
+      for (const pushes of everyone())
+        void (async () => {
+          const { person, preferences } = pushes;
+          if (
+            (await followers.follows(person, threadId)) ||
+            (await preferences.get(threadId)).own !== "inherit"
+          )
+            run(pushes);
+        })().catch((error: unknown) => {
+          if (pushes === ownerPushes)
+            ctx.log.warn(
+              `could not tell about thread ${threadId}: ${String(error)}`,
+            );
+        });
+    }
+
     async function status(): Promise<StatusView> {
+      const { presence, sender, subscriptions } = await mine();
       const [
         {
           expoPushUrl,
@@ -248,7 +372,7 @@ export function createPushNotificationsPlugin(
           childLevel,
         },
         rows,
-      ] = await Promise.all([settings.get(), subscriptions.list()]);
+      ] = [ctx.settings, await subscriptions.list()];
       return {
         enabled: true,
         subscriptionCount: rows.length,
@@ -265,11 +389,11 @@ export function createPushNotificationsPlugin(
     }
 
     async function sendTest(channel: "web" | "desktop") {
-      const config = await settings.get();
+      const config = ctx.settings;
       if (!(channel === "web" ? config.webEnabled : config.desktopEnabled)) {
         throw new Error(`${channel} notifications are disabled`);
       }
-      bb.realtime.publish(CLIENT_NOTIFICATION_CHANNEL, {
+      await delivery.emit("received", {
         id: randomUUID(),
         title: "bb notifications are working",
         body: "You’ll be notified when a thread needs your attention.",
@@ -279,43 +403,36 @@ export function createPushNotificationsPlugin(
       return { ok: true as const };
     }
 
-    bb.rpc.register(
-      sendNotificationRpcContract,
-      {
-        "notifications.send": async (input, context) => ({
+    ctx.provide(Outbound, {
+      async send(input, call) {
+        return {
           ok: true as const,
-          channels: await sender.send(input, context.experimental_caller),
-        }),
+          channels: await (await mine()).sender.send(input, call.plugin),
+        };
       },
-      {
-        experimental_discoverable: true,
-        experimental_description:
-          "Notifications on bb's mobile, web and desktop channels.",
-      },
-    );
-
-    bb.rpc.register(pushNotificationsRpcContract, {
-      "notifications.test": ({ channel }) => sendTest(channel),
-      "notifications.received": ({ id }) => {
-        sender.receive(id);
+    });
+    const delivery = ctx.provide(Notifications, {
+      test: ({ channel }) => sendTest(channel),
+      acknowledge: async ({ id }) => {
+        (await mine()).sender.receive(id);
         return { ok: true as const };
       },
-      "presence.touch": ({ channel }) => {
-        presence.touch(channel);
+      touch: async ({ channel }) => {
+        (await mine()).presence.touch(channel);
         return { ok: true as const };
       },
-      "pushSubscriptions.list": async () => ({
-        subscriptions: await subscriptions.listSummaries(),
+      devices: async () => ({
+        subscriptions: await (await mine()).subscriptions.listSummaries(),
       }),
-      "pushSubscriptions.add": (input) => subscriptions.add(input),
-      "pushSubscriptions.remove": async ({ id }) => {
-        if (!(await subscriptions.remove(id))) {
+      addDevice: async (input) => (await mine()).subscriptions.add(input),
+      removeDevice: async ({ id }) => {
+        if (!(await (await mine()).subscriptions.remove(id))) {
           throw new Error(`Push subscription not found: ${id}`);
         }
         return { ok: true as const };
       },
-      "threadNotifications.keyed": async ({ keys }) => {
-        const rows = await preferences.list(keys);
+      levels: async ({ keys }) => {
+        const rows = await (await mine()).preferences.list(keys);
         return Object.fromEntries(
           keys.map((key) => [
             key,
@@ -323,16 +440,17 @@ export function createPushNotificationsPlugin(
           ]),
         );
       },
-      "threadNotifications.list": async ({ threadIds }) => ({
-        threads: await preferences.list(threadIds),
+      listLevels: async ({ threadIds }) => ({
+        threads: await (await mine()).preferences.list(threadIds),
       }),
-      "threadNotifications.set": ({ threadId, level }) =>
-        preferences.set(threadId, level),
+      setLevel: async ({ threadId, level }) =>
+        (await mine()).preferences.set(threadId, level),
     });
 
-    bb.cli.register(
+    ctx.cli.register(
       defineCli({
         name: "push-notifications",
+        access: "everyone",
         summary: "Manage mobile, web, and desktop notifications",
         description:
           "Mobile devices receive Expo push messages; web and desktop clients receive system notifications while they are open.",
@@ -353,7 +471,7 @@ export function createPushNotificationsPlugin(
                 input.positionals.channel,
               );
               if (!channel.success) {
-                throw new PluginCliError("Use web or desktop", {
+                throw new CliError("Use web or desktop", {
                   code: "invalid_channel",
                   hint: "Mobile devices are tested from the phone itself; this command only reaches web and desktop clients.",
                 });
@@ -361,7 +479,7 @@ export function createPushNotificationsPlugin(
               try {
                 await sendTest(channel.data);
               } catch (error) {
-                throw new PluginCliError(
+                throw new CliError(
                   error instanceof Error ? error.message : String(error),
                   {
                     code: "channel_disabled",
@@ -410,7 +528,7 @@ export function createPushNotificationsPlugin(
                   : { threadId: input.options.thread }),
               });
               if (!parsed.success) {
-                throw new PluginCliError(
+                throw new CliError(
                   parsed.error.issues
                     .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
                     .join("; "),
@@ -419,10 +537,10 @@ export function createPushNotificationsPlugin(
               }
               let channels: DeliveryChannel[];
               try {
-                channels = await sender.send(parsed.data, { kind: "client" });
+                channels = await (await mine()).sender.send(parsed.data, "bb");
               } catch (error) {
                 if (!(error instanceof SendNotificationError)) throw error;
-                throw new PluginCliError(
+                throw new CliError(
                   error.message,
                   error.code === "thread_not_found"
                     ? { code: error.code }
@@ -433,13 +551,10 @@ export function createPushNotificationsPlugin(
                 );
               }
               if (channels.length === 0) {
-                throw new PluginCliError(
-                  "No channel received the notification",
-                  {
-                    code: "not_delivered",
-                    hint: "Run `bb push-notifications status` to see which channels are on, how many devices are registered, and the last mobile send.",
-                  },
-                );
+                throw new CliError("No channel received the notification", {
+                  code: "not_delivered",
+                  hint: "Run `bb push-notifications status` to see which channels are on, how many devices are registered, and the last mobile send.",
+                });
               }
               return {
                 exitCode: 0,
@@ -453,7 +568,7 @@ export function createPushNotificationsPlugin(
             summary: "List registered push devices",
             options: { json: JSON_OPTION },
             async run(input) {
-              const rows = await subscriptions.listSummaries();
+              const rows = await (await mine()).subscriptions.listSummaries();
               return {
                 exitCode: 0,
                 stdout: input.options.json
@@ -495,12 +610,14 @@ export function createPushNotificationsPlugin(
                 deviceLabel: input.options.label,
               });
               if (!parsed.success) {
-                throw new PluginCliError(
+                throw new CliError(
                   parsed.error.issues.map((issue) => issue.message).join("; "),
                   { code: "invalid_device" },
                 );
               }
-              const result = await subscriptions.add(parsed.data);
+              const result = await (
+                await mine()
+              ).subscriptions.add(parsed.data);
               return {
                 exitCode: 0,
                 stdout: input.options.json
@@ -522,8 +639,8 @@ export function createPushNotificationsPlugin(
             options: { json: JSON_OPTION },
             async run(input) {
               const id = input.positionals.id;
-              if (!(await subscriptions.remove(id))) {
-                throw new PluginCliError(`Push subscription not found: ${id}`, {
+              if (!(await (await mine()).subscriptions.remove(id))) {
+                throw new CliError(`Push subscription not found: ${id}`, {
                   code: "subscription_not_found",
                   hint: "Run `bb push-notifications list` for the registered ids.",
                 });
@@ -560,12 +677,13 @@ export function createPushNotificationsPlugin(
               const threadId = input.positionals.thread;
               let row: ThreadNotifications;
               try {
+                const { preferences } = await mine();
                 if (input.options.level !== undefined) {
                   await preferences.set(threadId, input.options.level);
                 }
                 row = await preferences.get(threadId);
               } catch (error) {
-                throw new PluginCliError(
+                throw new CliError(
                   error instanceof Error ? error.message : String(error),
                   { code: "thread_not_found" },
                 );
@@ -595,38 +713,52 @@ export function createPushNotificationsPlugin(
       }),
     );
 
-    bb.events.on("interaction.pending", (payload) => {
-      sender.onInteractionPending(payload);
+    ctx.on("threads/interactionPending", (payload) => {
+      tell(payload.thread.id, ({ sender }) =>
+        sender.onInteractionPending(payload),
+      );
     });
-    bb.events.on("thread.idle", (payload) => {
-      sender.onThreadIdle(payload);
+    ctx.on("threads/idle", (payload) => {
+      tell(payload.thread.id, ({ sender }) => sender.onThreadIdle(payload));
     });
-    bb.events.on("thread.failed", (payload) => {
-      sender.onThreadFailed(payload);
+    ctx.on("threads/failed", (payload) => {
+      tell(payload.thread.id, ({ sender }) => sender.onThreadFailed(payload));
     });
-    bb.events.on("experimental_thread.read", (payload) => {
-      sender.onThreadRead(payload);
+    ctx.on("threads/read", (payload) => {
+      ownerPushes.sender.onThreadRead(payload);
     });
-    bb.events.on("experimental_thread.parentChanged", ({ thread }) =>
-      preferences.publishSubtree(thread.id),
+    ctx.on("threads/deleted", ({ thread }) => followers.forget(thread.id));
+    ctx.on("people/changed", () => {
+      following = following.then(followPeople);
+      return following;
+    });
+    ctx.on("threads/parentChanged", ({ thread }) =>
+      ownerPushes.preferences.publishSubtree(thread.id),
     );
-    bb.events.on("thread.unarchived", ({ thread }) =>
-      preferences.publishSubtree(thread.id),
+    ctx.on("threads/unarchived", ({ thread }) =>
+      ownerPushes.preferences.publishSubtree(thread.id),
     );
-    bb.background.schedule("expo-receipts", "*/5 * * * *", () =>
-      sender.checkExpoReceipts(),
-    );
-    bb.background.service("push-sender", {
-      async start(signal) {
-        await sender.start();
-        try {
-          await waitForAbort(signal);
-        } finally {
-          await sender.stop();
-        }
-      },
+    ctx.background.schedule("expo-receipts", "*/5 * * * *", async (run) => {
+      for (const { sender } of everyone())
+        await sender.checkExpoReceipts(run.signal);
+    });
+    ctx.background.service("push-sender", async (run) => {
+      run.effect(() => () => {
+        running = false;
+        return Promise.all(everyone().map(({ sender }) => sender.stop())).then(
+          () => undefined,
+        );
+      });
+      running = true;
+      for (const { sender } of everyone()) await sender.start();
+      await run.sleep();
     });
   };
 }
 
-export default createPushNotificationsPlugin();
+export default definePlugin({
+  inject,
+  provides,
+  settings,
+  apply: createPushNotificationsApply(),
+});

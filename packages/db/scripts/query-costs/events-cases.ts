@@ -49,6 +49,7 @@ import {
   findStoredItemTurnIdInRange,
   getStoredItemTreeSequenceRange,
   getStoredProviderSession,
+  getStoredTurnRequestEventBefore,
   getStoredTurnRequestEventForTurn,
   hasTimelineGroupingContextChangesInRange,
   getTurnFinalAgentMessageEventRow,
@@ -71,12 +72,13 @@ import {
   listItemEventSpansByItems,
   listLatestBackgroundTaskStateRowsByItemIds,
   listLatestOpenBackgroundTaskStateRowsForThread,
+  listLatestThreadStateEventRowsByKinds,
   listLatestThreadStateEventRowsByThreadIds,
   listLatestTurnFinalAgentMessageEventRows,
   listOpenBackgroundTaskItemRowsForHost,
   listOpenBackgroundTaskItemRowsForThread,
   listOpenTurnInputAcceptedRowsByThreadIds,
-  listOwnerStoppedBackgroundTaskRowsForHost,
+  listOwnerStoppedBackgroundTaskRowsSinceLastRequestForHost,
   listStoredThreadInteractionLifecycleRows,
   listStoredThreadNoticeAndInteractionRows,
   listStoredBufferedTextDeltaRowsByItems,
@@ -87,6 +89,7 @@ import {
   listStoredEventRowMetadata,
   listStoredEventRows,
   listStoredEventRowsByParentToolCallIds,
+  listStoredEventRowsAtSequences,
   listStoredEventRowsInSequenceRange,
   listStoredItemLifecycleRowsByItems,
   listStoredRootConversationOutlineEventRows,
@@ -628,6 +631,15 @@ const LIVE_TURN_COST_CASES: readonly QueryCostCase[] = [
     variant: LIVE_TURN,
     run: (db, fixture) =>
       getLastStoredTurnRequestEvent(db, fixture.liveTurn.threadId),
+  },
+  {
+    name: `${EVENTS}#getStoredTurnRequestEventBefore`,
+    variant: LIVE_TURN,
+    run: (db, fixture) =>
+      getStoredTurnRequestEventBefore(db, {
+        beforeSequence: Number.MAX_SAFE_INTEGER,
+        threadId: fixture.liveTurn.threadId,
+      }),
   },
   {
     name: `${EVENTS}#listCommandItemDataByItemIds`,
@@ -1178,10 +1190,6 @@ export const EVENTS_COST_CASES: readonly QueryCostCase[] = [
   },
   {
     name: `${EVENTS}#getStoredConversationOutlineProjectionState`,
-    growsWith: {
-      history:
-        "No index singles out nested turn/started rows, so a thread without one checks every turn start and acceptance",
-    },
     run: (db, fixture) =>
       getStoredConversationOutlineProjectionState(db, {
         classificationSequenceStart: 0,
@@ -1260,6 +1268,17 @@ export const EVENTS_COST_CASES: readonly QueryCostCase[] = [
         maxInlineOutputChars: MAX_INLINE_OUTPUT_CHARS,
         threadId: fixture.threadId,
         throughSequence: fixture.latestSequence,
+      }),
+  },
+  {
+    name: `${EVENTS}#listStoredEventRowsAtSequences`,
+    run: (db, fixture) =>
+      listStoredEventRowsAtSequences(db, {
+        maxInlineOutputChars: MAX_INLINE_OUTPUT_CHARS,
+        sequences: fixture.turns
+          .slice(-20)
+          .map(({ completedSequence }) => completedSequence),
+        threadId: fixture.threadId,
       }),
   },
   {
@@ -1470,13 +1489,13 @@ export const EVENTS_COST_CASES: readonly QueryCostCase[] = [
       listOpenBackgroundTaskItemRowsForHost(db, { hostId: fixture.hostId }),
   },
   {
-    name: `${EVENTS}#listOwnerStoppedBackgroundTaskRowsForHost`,
+    name: `${EVENTS}#listOwnerStoppedBackgroundTaskRowsSinceLastRequestForHost`,
     growsWith: {
       history:
         "Probes each live thread on the host for settled background tasks, and the seed grows the host's threads",
     },
     run: (db, fixture) =>
-      listOwnerStoppedBackgroundTaskRowsForHost(db, {
+      listOwnerStoppedBackgroundTaskRowsSinceLastRequestForHost(db, {
         hostId: fixture.hostId,
         settledSinceMs: 0,
       }),
@@ -1603,6 +1622,14 @@ export const EVENTS_COST_CASES: readonly QueryCostCase[] = [
         scope: threadScope(),
         type: "system/thread/interrupted",
         data: { reason: "manual-stop" },
+      }),
+  },
+  {
+    name: `${EVENTS}#listLatestThreadStateEventRowsByKinds`,
+    run: (db, fixture) =>
+      listLatestThreadStateEventRowsByKinds(db, {
+        threadId: fixture.threadId,
+        kinds: [THREAD_SESSION_OPTIONS_STATE_KIND, "provider-codex/goal"],
       }),
   },
   {

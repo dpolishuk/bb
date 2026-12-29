@@ -7,32 +7,28 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { Navigate } from "@get-bb/plugin";
+import type {
+  SetupFailureDetail,
+  SetupGuideSectionProps,
+} from "@get-bb/plugin/bb-only";
+import { CallError, useEvent, useService } from "@get-bb/plugin/app";
 import {
-  experimental_copyToClipboard,
-  UrlLink as UrlLink,
-  useBbNavigate,
-  useRealtime,
+  UrlLink,
   useRealtimeConnectionState,
-  useRpc,
-  useSdk,
-  type InternalDoNotUseSetupFailureDetail,
-  type InternalDoNotUseSetupGuideSectionProps,
-} from "@get-bb/plugin-sdk/app";
-import { experimental_BbHttpError } from "@get-bb/plugin-sdk";
+  copyToClipboard,
+} from "@get-bb/plugin/ui";
 import { mobileAppDownloads } from "@bb/domain";
 import {
   encodeMobilePairingPayload,
   mobilePairingPayload,
   type MobilePairingPayload,
 } from "@bb/connect-client";
-import type { connectRpcContract } from "./src/rpc.js";
+import { Connect } from "./src/contract.js";
 import type { MachineCodeErrorCode } from "./src/machine-code.js";
+import { AccountSetup } from "bb-plugin-bb-account/src/contract.js";
 import {
-  ACCOUNT_PLUGIN_ID,
   accountErrorCode,
-  accountStatusSchema,
-  loginPollOutputSchema,
-  loginViewSchema,
   type LoginView,
 } from "bb-plugin-bb-account/src/schemas.js";
 import QRCode from "qrcode";
@@ -48,6 +44,7 @@ import {
   formatCountdown,
   useCountdown,
 } from "@bb/shared-ui/hooks/use-countdown";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
 import { cn } from "@bb/shared-ui/lib/utils";
@@ -68,7 +65,7 @@ import {
   PendingStatus,
   QuietTextAction,
 } from "@bb/shared-ui/sign-in-panel";
-import { CONNECT_REALTIME_CHANNEL, type ConnectStatus } from "@/src/types";
+import type { ConnectStatus } from "@/src/types";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -147,7 +144,7 @@ const PAIR_ERROR_COPY: Record<ConnectPairErrorCode, PairErrorCopy> = {
 
 function isUnavailableError(error: unknown): boolean {
   return (
-    error instanceof experimental_BbHttpError &&
+    error instanceof CallError &&
     (error.code === "plugin_not_found" || error.code === "plugin_not_running")
   );
 }
@@ -173,85 +170,6 @@ function toPairErrorCode(
   detail: ConnectPairErrorCode | "other",
 ): ConnectPairErrorCode {
   return detail === "other" ? "invalid_code" : detail;
-}
-
-function asStatus(payload: unknown): ConnectStatus | null {
-  if (payload === null || typeof payload !== "object") return null;
-  const record = payload as {
-    state?: unknown;
-    paired?: unknown;
-    enabled?: unknown;
-    handle?: unknown;
-    url?: unknown;
-    dashboardUrl?: unknown;
-    lastError?: unknown;
-    nextRetryAt?: unknown;
-    since?: unknown;
-    remoteClients?: unknown;
-    lastRemoteActivityAt?: unknown;
-    shares?: unknown;
-  };
-  if (
-    (record.state !== "disconnected" &&
-      record.state !== "pairing" &&
-      record.state !== "connected" &&
-      record.state !== "reconnecting") ||
-    typeof record.paired !== "boolean" ||
-    typeof record.since !== "number"
-  ) {
-    return null;
-  }
-  const shares: ConnectStatus["shares"] = [];
-  if (Array.isArray(record.shares)) {
-    for (const entry of record.shares) {
-      if (
-        entry !== null &&
-        typeof entry === "object" &&
-        typeof (entry as { hostId?: unknown }).hostId === "string" &&
-        typeof (entry as { hostName?: unknown }).hostName === "string" &&
-        typeof (entry as { port?: unknown }).port === "number" &&
-        typeof (entry as { createdAt?: unknown }).createdAt === "number" &&
-        typeof (entry as { url?: unknown }).url === "string"
-      ) {
-        shares.push({
-          hostId: (entry as { hostId: string }).hostId,
-          hostName: (entry as { hostName: string }).hostName,
-          port: (entry as { port: number }).port,
-          createdAt: (entry as { createdAt: number }).createdAt,
-          url: (entry as { url: string }).url,
-          ...(typeof (entry as { unavailableReason?: unknown })
-            .unavailableReason === "string"
-            ? {
-                unavailableReason: (entry as { unavailableReason: string })
-                  .unavailableReason,
-              }
-            : {}),
-        });
-      }
-    }
-  }
-  return {
-    state: record.state,
-    paired: record.paired,
-    enabled: typeof record.enabled === "boolean" ? record.enabled : true,
-    handle: typeof record.handle === "string" ? record.handle : null,
-    url: typeof record.url === "string" ? record.url : null,
-    dashboardUrl:
-      typeof record.dashboardUrl === "string"
-        ? record.dashboardUrl
-        : "https://getbb.app/dashboard",
-    lastError: typeof record.lastError === "string" ? record.lastError : null,
-    nextRetryAt:
-      typeof record.nextRetryAt === "number" ? record.nextRetryAt : null,
-    since: record.since,
-    remoteClients:
-      typeof record.remoteClients === "number" ? record.remoteClients : 0,
-    lastRemoteActivityAt:
-      typeof record.lastRemoteActivityAt === "number"
-        ? record.lastRemoteActivityAt
-        : null,
-    shares,
-  };
 }
 
 function formatSince(sinceMs: number): string {
@@ -296,29 +214,23 @@ function isCompleteCode(formatted: string): boolean {
 
 function StatusDot({ tone }: { tone: "ok" | "warn" | "muted" }) {
   return (
-    <span
-      aria-hidden="true"
+    <ActivityMotion
+      motion="pulse"
+      active={tone === "warn"}
+      aria-hidden
       className={cn(
         "size-2 shrink-0 rounded-full",
         tone === "ok" &&
           "bg-success shadow-[0_0_0_3px_color-mix(in_oklab,var(--success)_18%,transparent)]",
         tone === "warn" &&
-          "animate-pulse bg-warning shadow-[0_0_0_3px_color-mix(in_oklab,var(--warning)_22%,transparent)]",
+          "bg-warning shadow-[0_0_0_3px_color-mix(in_oklab,var(--warning)_22%,transparent)]",
         tone === "muted" && "bg-muted-foreground/50",
       )}
     />
   );
 }
 
-function QrCodeImage({
-  value,
-  alt,
-  className,
-}: {
-  value: string;
-  alt: string;
-  className?: string;
-}) {
+function QrCodeImage({ value, alt }: { value: string; alt: string }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -339,10 +251,7 @@ function QrCodeImage({
     <img
       src={dataUrl}
       alt={alt}
-      className={cn(
-        "size-32 rounded-md border border-border bg-white p-1.5",
-        className,
-      )}
+      className="size-40 shrink-0 rounded-md border border-border bg-white p-1.5"
     />
   );
 }
@@ -372,7 +281,7 @@ function UrlHero({ url, showOpen }: { url: string; showOpen: boolean }) {
   }, []);
 
   const copy = useCallback(() => {
-    void experimental_copyToClipboard({ text: url }).then((copied) => {
+    void copyToClipboard({ text: url }).then((copied) => {
       if (!copied) {
         selectUrl();
         setCopyState("manual");
@@ -432,7 +341,7 @@ function QuietCopyButton({ text, label }: { text: string; label: string }) {
     [],
   );
   const copy = useCallback(() => {
-    void experimental_copyToClipboard({ text }).then((written) => {
+    void copyToClipboard({ text }).then((written) => {
       if (!written) return;
       setCopied(true);
       if (timerRef.current !== null) clearTimeout(timerRef.current);
@@ -463,10 +372,10 @@ function PairForm({
   dashboardUrl: string;
   layout: "settings" | "setupGuide";
   onSubmitted?: () => void;
-  onFailed?: (detail: InternalDoNotUseSetupFailureDetail) => void;
+  onFailed?: (detail: SetupFailureDetail) => void;
   onPaired: () => void;
 }) {
-  const sdk = useSdk();
+  const account = useService(AccountSetup);
   const [code, setCode] = useState("");
   const [pending, setPending] = useState(false);
   const [errorCode, setErrorCode] = useState<ConnectPairErrorCode | null>(null);
@@ -481,29 +390,22 @@ function PairForm({
       onSubmitted?.();
       setPending(true);
       setErrorCode(null);
-      sdk.plugins
-        .callRpc({
-          pluginId: ACCOUNT_PLUGIN_ID,
-          method: "redeemCode",
-          input: { code: canonical, baseUrl: null },
-          outputSchema: accountStatusSchema,
-        })
-        .then(
-          () => {
-            setPending(false);
-            setCode("");
-            submittedRef.current = null;
-            onPaired();
-          },
-          (rpcError: unknown) => {
-            const detail = pairFailureDetail(rpcError);
-            setPending(false);
-            setErrorCode(toPairErrorCode(detail));
-            onFailed?.(detail);
-          },
-        );
+      account.redeemCode({ code: canonical, baseUrl: null }).then(
+        () => {
+          setPending(false);
+          setCode("");
+          submittedRef.current = null;
+          onPaired();
+        },
+        (rpcError: unknown) => {
+          const detail = pairFailureDetail(rpcError);
+          setPending(false);
+          setErrorCode(toPairErrorCode(detail));
+          onFailed?.(detail);
+        },
+      );
     },
-    [pending, sdk, onSubmitted, onFailed, onPaired],
+    [pending, account, onSubmitted, onFailed, onPaired],
   );
 
   const onChange = useCallback(
@@ -559,7 +461,11 @@ function PairForm({
           />
           <Button type="submit" disabled={pending || !complete}>
             {pending ? (
-              <Icon name="Spinner" className="size-4 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                iconClassName="size-4"
+              />
             ) : null}
             Pair
           </Button>
@@ -588,9 +494,7 @@ function PairForm({
   );
 }
 
-function signInStartFailureDetail(
-  error: unknown,
-): InternalDoNotUseSetupFailureDetail {
+function signInStartFailureDetail(error: unknown): SetupFailureDetail {
   if (isUnavailableError(error)) return "account_unavailable";
   switch (accountErrorCode(error)) {
     case "rate_limited":
@@ -606,7 +510,7 @@ function signInStartFailureDetail(
 
 function loginFailureDetail(
   state: "denied" | "expired" | "failed",
-): InternalDoNotUseSetupFailureDetail {
+): SetupFailureDetail {
   return state === "failed" ? "login_failed" : state;
 }
 
@@ -653,11 +557,7 @@ function MobilePairingCard({
             expired && "opacity-40 saturate-0",
           )}
         >
-          <QrCodeImage
-            value={qrText}
-            alt="QR code to pair the bb mobile app"
-            className="size-40"
-          />
+          <QrCodeImage value={qrText} alt="QR code to pair the bb mobile app" />
         </div>
         <div className="min-w-0 flex-1 space-y-2">
           <p className="text-sm">
@@ -694,7 +594,11 @@ function MobilePairingCard({
                   onClick={onRenew}
                 >
                   {minting ? (
-                    <Icon name="Spinner" className="size-4 animate-spin" />
+                    <ActivityMotion
+                      motion="spin"
+                      icon="Spinner"
+                      iconClassName="size-4"
+                    />
                   ) : null}
                   Generate a new code
                 </Button>
@@ -717,7 +621,7 @@ function MobilePairingCard({
 }
 
 function AddMobileDeviceSection({ dashboardUrl }: { dashboardUrl: string }) {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const [payload, setPayload] = useState<MobilePairingPayload | null>(null);
   const [minting, setMinting] = useState(false);
   const [errorCode, setErrorCode] = useState<MachineCodeErrorCode | null>(null);
@@ -727,7 +631,7 @@ function AddMobileDeviceSection({ dashboardUrl }: { dashboardUrl: string }) {
     if (minting) return;
     setMinting(true);
     setErrorCode(null);
-    rpc.call("createMachineCode").then(
+    connect.createMachineCode().then(
       (result) => {
         setMinting(false);
         setPayload(mobilePairingPayload(result));
@@ -737,7 +641,7 @@ function AddMobileDeviceSection({ dashboardUrl }: { dashboardUrl: string }) {
         setErrorCode(toMachineCodeErrorCode(rpcError));
       },
     );
-  }, [minting, rpc]);
+  }, [minting, connect]);
 
   return (
     <div className="mt-3 space-y-2.5 border-t border-border-seam pt-3">
@@ -760,7 +664,11 @@ function AddMobileDeviceSection({ dashboardUrl }: { dashboardUrl: string }) {
             onClick={mint}
           >
             {minting ? (
-              <Icon name="Spinner" className="size-3.5 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                iconClassName="size-3.5"
+              />
             ) : (
               <Icon
                 name={errorCode === "network" ? "RotateCcw" : "Plus"}
@@ -849,7 +757,7 @@ function SharedPortsSection({
   shares: ConnectStatus["shares"];
   dimmed: boolean;
 }) {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const [portInput, setPortInput] = useState("");
   const [formOpen, setFormOpen] = useState(false);
   const [exposing, setExposing] = useState(false);
@@ -870,7 +778,7 @@ function SharedPortsSection({
     }
     setExposing(true);
     setError(null);
-    rpc.call("expose", { port }).then(
+    connect.expose({ port }).then(
       () => {
         setExposing(false);
         setPortInput("");
@@ -881,7 +789,7 @@ function SharedPortsSection({
         setError(errorText(rpcError));
       },
     );
-  }, [portInput, exposing, revokingHost, rpc]);
+  }, [portInput, exposing, revokingHost, connect]);
 
   const unexpose = useCallback(
     (hostId: string, port: number) => {
@@ -889,7 +797,7 @@ function SharedPortsSection({
       const key = `${hostId}:${port}`;
       setRevokingShare(key);
       setError(null);
-      rpc.call("unexpose", { hostId, port }).then(
+      connect.unexpose({ hostId, port }).then(
         () => {
           setRevokingShare(null);
         },
@@ -899,7 +807,7 @@ function SharedPortsSection({
         },
       );
     },
-    [revokingShare, revokingHost, rpc],
+    [revokingShare, revokingHost, connect],
   );
 
   const unexposeAll = async (hostId: string) => {
@@ -907,7 +815,7 @@ function SharedPortsSection({
     setRevokingHost(hostId);
     setError(null);
     try {
-      await rpc.call("unexposeAll", { hostId });
+      await connect.unexposeAll({ hostId });
     } catch (rpcError) {
       setError(errorText(rpcError));
     } finally {
@@ -993,7 +901,11 @@ function SharedPortsSection({
                     onClick={() => void unexposeAll(group.hostId)}
                   >
                     {revokingHost === group.hostId ? (
-                      <Icon name="Spinner" className="size-4 animate-spin" />
+                      <ActivityMotion
+                        motion="spin"
+                        icon="Spinner"
+                        iconClassName="size-4"
+                      />
                     ) : null}
                     Revoke all ({group.shares.length})
                   </Button>
@@ -1049,9 +961,10 @@ function SharedPortsSection({
                         onClick={() => unexpose(share.hostId, share.port)}
                       >
                         {revokingShare === `${share.hostId}:${share.port}` ? (
-                          <Icon
-                            name="Spinner"
-                            className="size-4 animate-spin"
+                          <ActivityMotion
+                            motion="spin"
+                            icon="Spinner"
+                            iconClassName="size-4"
                           />
                         ) : null}
                         Revoke
@@ -1093,7 +1006,11 @@ function SharedPortsSection({
             }
           >
             {exposing ? (
-              <Icon name="Spinner" className="size-4 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                iconClassName="size-4"
+              />
             ) : null}
             Expose
           </Button>
@@ -1153,7 +1070,11 @@ function TurnOffDialog({
                 onClick={onConfirm}
               >
                 {pending ? (
-                  <Icon name="Spinner" className="size-4 animate-spin" />
+                  <ActivityMotion
+                    motion="spin"
+                    icon="Spinner"
+                    iconClassName="size-4"
+                  />
                 ) : null}
                 {pending ? "Turning off…" : "Turn off"}
               </Button>
@@ -1175,11 +1096,11 @@ interface AccountLogin {
 
 function useAccountLogin(
   onSignedIn: () => void,
-  onFailed: (detail: InternalDoNotUseSetupFailureDetail) => void,
+  onFailed: (detail: SetupFailureDetail) => void,
   openOnStart: boolean,
 ): AccountLogin {
-  const sdk = useSdk();
-  const navigate = useBbNavigate();
+  const account = useService(AccountSetup);
+  const navigate = useService(Navigate);
   const [login, setLogin] = useState<LoginView | null>(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1195,28 +1116,21 @@ function useAccountLogin(
   const start = useCallback(() => {
     setStarting(true);
     setError(null);
-    sdk.plugins
-      .callRpc({
-        pluginId: ACCOUNT_PLUGIN_ID,
-        method: "login.start",
-        input: { baseUrl: null },
-        outputSchema: loginViewSchema,
-      })
-      .then(
-        (view) => {
-          setStarting(false);
-          setLogin(view);
-          if (openOnStart && view.state === "pending") {
-            navigate.openUrl(view.verificationUrl);
-          }
-        },
-        (rpcError: unknown) => {
-          setStarting(false);
-          setError(signInStartErrorText(rpcError));
-          onFailedRef.current(signInStartFailureDetail(rpcError));
-        },
-      );
-  }, [navigate, openOnStart, sdk]);
+    account.startLogin({ baseUrl: null }).then(
+      (view) => {
+        setStarting(false);
+        setLogin(view);
+        if (openOnStart && view.state === "pending") {
+          navigate.openUrl(view.verificationUrl);
+        }
+      },
+      (rpcError: unknown) => {
+        setStarting(false);
+        setError(signInStartErrorText(rpcError));
+        onFailedRef.current(signInStartFailureDetail(rpcError));
+      },
+    );
+  }, [navigate, openOnStart, account]);
 
   const pendingId = login?.state === "pending" ? login.id : null;
   useEffect(() => {
@@ -1225,13 +1139,8 @@ function useAccountLogin(
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
-      sdk.plugins
-        .callRpc({
-          pluginId: ACCOUNT_PLUGIN_ID,
-          method: "login.poll",
-          input: { loginId: pendingId },
-          outputSchema: loginPollOutputSchema,
-        })
+      account
+        .pollLogin({ loginId: pendingId })
         .then(
           (result) => {
             failures = 0;
@@ -1252,7 +1161,7 @@ function useAccountLogin(
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [pendingId, sdk]);
+  }, [pendingId, account]);
 
   const signedInId = login?.state === "signed-in" ? login.id : null;
   useEffect(() => {
@@ -1274,21 +1183,14 @@ function useAccountLogin(
 
   const cancel = useCallback(() => {
     if (pendingId !== null) {
-      sdk.plugins
-        .callRpc({
-          pluginId: ACCOUNT_PLUGIN_ID,
-          method: "login.cancel",
-          input: { loginId: pendingId },
-          outputSchema: loginPollOutputSchema.pick({ login: true }),
-        })
-        .then(
-          () => {},
-          () => {},
-        );
+      account.cancelLogin({ loginId: pendingId }).then(
+        () => {},
+        () => {},
+      );
     }
     setLogin(null);
     setError(null);
-  }, [pendingId, sdk]);
+  }, [pendingId, account]);
 
   return { login, starting, error, start, cancel };
 }
@@ -1310,7 +1212,11 @@ function AccountSignInCard({ onSignedIn }: { onSignedIn: () => void }) {
           onClick={() => start()}
         >
           {starting ? (
-            <Icon name="Spinner" className="size-4 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Spinner"
+              iconClassName="size-4"
+            />
           ) : null}
           Sign in to your bb account
         </Button>
@@ -1375,7 +1281,7 @@ function AccountSignInCard({ onSignedIn }: { onSignedIn: () => void }) {
         </Button>
       </div>
       <p className="flex items-center gap-2 text-xs text-subtle-foreground">
-        <Icon name="Spinner" className="size-3.5 animate-spin" />
+        <ActivityMotion motion="spin" icon="Spinner" iconClassName="size-3.5" />
         Waiting for you to approve it. You can approve from any device.
       </p>
     </div>
@@ -1441,7 +1347,7 @@ function TurnOffControls({
   onChanged: () => void;
   onTurnedOff: () => void;
 }) {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1449,7 +1355,7 @@ function TurnOffControls({
   const turnOff = useCallback(() => {
     setPending(true);
     setError(null);
-    rpc.call("setRemoteAccess", { enabled: false }).then(
+    connect.setRemoteAccess({ enabled: false }).then(
       () => {
         setPending(false);
         setConfirmOpen(false);
@@ -1461,7 +1367,7 @@ function TurnOffControls({
         setError(errorText(rpcError));
       },
     );
-  }, [rpc, onChanged, onTurnedOff]);
+  }, [connect, onChanged, onTurnedOff]);
 
   const host = status.url !== null ? hostOf(status.url) : "this bb";
 
@@ -1587,14 +1493,14 @@ function OffContent({
   status: ConnectStatus;
   onChanged: () => void;
 }) {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const turnOn = useCallback(() => {
     setPending(true);
     setError(null);
-    rpc.call("setRemoteAccess", { enabled: true }).then(
+    connect.setRemoteAccess({ enabled: true }).then(
       () => {
         setPending(false);
         onChanged();
@@ -1604,7 +1510,7 @@ function OffContent({
         setError(errorText(rpcError));
       },
     );
-  }, [rpc, onChanged]);
+  }, [connect, onChanged]);
 
   return (
     <div className="space-y-4">
@@ -1614,7 +1520,11 @@ function OffContent({
         <span className="flex-1" />
         <Button type="button" size="sm" disabled={pending} onClick={turnOn}>
           {pending ? (
-            <Icon name="Spinner" className="size-4 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Spinner"
+              iconClassName="size-4"
+            />
           ) : null}
           Turn on
         </Button>
@@ -1633,7 +1543,7 @@ function OffContent({
 }
 
 function useConnectStatus() {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const connectionState = useRealtimeConnectionState();
   const previousConnectionState = useRef(connectionState);
   const [status, setStatus] = useState<ConnectStatus | null>(null);
@@ -1642,23 +1552,18 @@ function useConnectStatus() {
 
   const refetch = useCallback(() => {
     const request = ++latestStatusRequest.current;
-    rpc.call("status").then(
+    connect.status().then(
       (result) => {
         if (request !== latestStatusRequest.current) return;
-        const next = asStatus(result);
-        if (next !== null) {
-          setStatus(next);
-          setLoadError(null);
-        } else {
-          setLoadError("Unexpected status payload.");
-        }
+        setStatus(result);
+        setLoadError(null);
       },
       (error: unknown) => {
         if (request !== latestStatusRequest.current) return;
         setLoadError(errorText(error));
       },
     );
-  }, [rpc]);
+  }, [connect]);
 
   useEffect(() => {
     refetch();
@@ -1672,12 +1577,9 @@ function useConnectStatus() {
     }
   }, [connectionState, refetch]);
 
-  useRealtime(CONNECT_REALTIME_CHANNEL, (payload) => {
-    const next = asStatus(payload);
-    if (next !== null) {
-      setStatus(next);
-      setLoadError(null);
-    }
+  useEvent(Connect, "changed", (next) => {
+    setStatus(next);
+    setLoadError(null);
   });
 
   return { status, loadError, refetch };
@@ -1819,11 +1721,10 @@ function AppInstallQr({ platform }: { platform: MobilePlatform }) {
   );
   if (install === undefined) return null;
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap items-center gap-3">
       <QrCodeImage
         value={install.url}
         alt={`QR code to install bb on ${install.label}`}
-        className="size-16 shrink-0 p-1"
       />
       <div className="flex flex-col items-start gap-2">
         <p>Scan with your phone's camera.</p>
@@ -1863,14 +1764,14 @@ type PhonePairing =
   | { kind: "paired" };
 
 function usePhonePairing(active: boolean): PhonePairing {
-  const rpc = useRpc<typeof connectRpcContract>();
+  const connect = useService(Connect);
   const [pairing, setPairing] = useState<PhonePairing>({ kind: "loading" });
   const [mintRequest, setMintRequest] = useState(0);
 
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    rpc.call("createMachineCode").then(
+    connect.createMachineCode().then(
       (result) => {
         if (!cancelled) {
           setPairing({ kind: "code", payload: mobilePairingPayload(result) });
@@ -1885,7 +1786,7 @@ function usePhonePairing(active: boolean): PhonePairing {
     return () => {
       cancelled = true;
     };
-  }, [active, mintRequest, rpc]);
+  }, [active, mintRequest, connect]);
 
   const payload = pairing.kind === "code" ? pairing.payload : null;
   useEffect(() => {
@@ -1916,8 +1817,8 @@ function usePhonePairing(active: boolean): PhonePairing {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const lookup = () => {
-      rpc
-        .call("lookupMachineCode", { code })
+      connect
+        .lookupMachineCode({ code })
         .then(
           (result) => {
             if (!cancelled && result.consumed) setPairing({ kind: "paired" });
@@ -1933,7 +1834,7 @@ function usePhonePairing(active: boolean): PhonePairing {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [active, code, rpc]);
+  }, [active, code, connect]);
 
   return pairing;
 }
@@ -1956,14 +1857,13 @@ function PairingCode({
     return <PendingStatus>Getting a pairing code…</PendingStatus>;
   }
   return (
-    <div className="flex items-stretch gap-3">
+    <div className="flex flex-wrap items-center gap-3">
       <QrCodeImage
         value={encodeMobilePairingPayload(pairing.payload)}
         alt="QR code to pair the bb mobile app"
-        className="size-16 shrink-0 p-1"
       />
       <CodeDisplay
-        className="flex-1"
+        className="grow"
         code={pairing.payload.code}
         label="Mobile pairing code"
         copyLabel="Copy pairing code"
@@ -2136,10 +2036,12 @@ function setupGuideLoginPanel(
         SETUP_OPTION_ICON_GUTTER_CLASS,
       )}
     >
-      <Icon
-        name="Spinner"
+      <ActivityMotion
+        motion="spin"
+        icon="Spinner"
+        className="shrink-0 text-subtle-foreground"
+        iconClassName="size-3.5"
         aria-hidden
-        className="size-3.5 shrink-0 animate-spin text-subtle-foreground"
       />
       <span>
         Finish signing in on{" "}
@@ -2169,18 +2071,16 @@ export function ConnectSetupGuideSection({
   onPhone,
   onSetupStarted,
   onSetupFailed,
-}: InternalDoNotUseSetupGuideSectionProps) {
-  const rpc = useRpc<typeof connectRpcContract>();
-  const navigate = useBbNavigate();
+}: SetupGuideSectionProps) {
+  const connect = useService(Connect);
+  const navigate = useService(Navigate);
   const { status, loadError, refetch } = useConnectStatus();
   const reportSignInFailed = useCallback(
-    (detail: InternalDoNotUseSetupFailureDetail) =>
-      onSetupFailed("sign_in", detail),
+    (detail: SetupFailureDetail) => onSetupFailed("sign_in", detail),
     [onSetupFailed],
   );
   const reportPairingFailed = useCallback(
-    (detail: InternalDoNotUseSetupFailureDetail) =>
-      onSetupFailed("pairing", detail),
+    (detail: SetupFailureDetail) => onSetupFailed("pairing", detail),
     [onSetupFailed],
   );
   const { login, starting, error, start, cancel } = useAccountLogin(
@@ -2209,13 +2109,13 @@ export function ConnectSetupGuideSection({
     if (turnOnKey === null || !remoteAccessOff) return;
     if (turnedOnForRef.current === turnOnKey) return;
     turnedOnForRef.current = turnOnKey;
-    rpc
-      .call("setRemoteAccess", { enabled: true })
+    connect
+      .setRemoteAccess({ enabled: true })
       .then(refetch, (rpcError: unknown) => {
         setTurnOnError(errorText(rpcError));
         onSetupFailed("turn_on");
       });
-  }, [onSetupFailed, refetch, remoteAccessOff, rpc, turnOnKey]);
+  }, [onSetupFailed, refetch, remoteAccessOff, connect, turnOnKey]);
   useEffect(() => {
     if (
       codePairing !== null &&
@@ -2259,7 +2159,7 @@ export function ConnectSetupGuideSection({
       return;
     }
     setTurningOn(true);
-    rpc.call("setRemoteAccess", { enabled: true }).then(
+    connect.setRemoteAccess({ enabled: true }).then(
       () => {
         setTurningOn(false);
         refetch();
@@ -2363,7 +2263,11 @@ export function ConnectSetupGuideSection({
             onClick={setUp}
           >
             {starting || turningOn ? (
-              <Icon name="Spinner" className="size-4 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                iconClassName="size-4"
+              />
             ) : null}
             Set up
           </Button>
@@ -2397,4 +2301,3 @@ export function ConnectSetupGuideSection({
     </SetupOptionRow>
   );
 }
-

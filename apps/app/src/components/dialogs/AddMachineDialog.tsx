@@ -1,5 +1,5 @@
 import { nanoid } from "nanoid";
-import { MachineAccessControls } from "@/components/settings/MachineAccessSettings";
+import { MachineAccessControls } from "@/components/machines/MachineAccessSettings";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { machineServerAccessReady } from "@/components/machines/machine-server-access";
 import {
@@ -25,6 +25,7 @@ import {
   formatCountdown,
   useCountdown,
 } from "@bb/shared-ui/hooks/use-countdown";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { InlineTextButton, PendingStatus } from "@bb/shared-ui/sign-in-panel";
 import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
@@ -36,7 +37,8 @@ import {
   getMutationErrorMessage,
   isAbortLikeError,
 } from "@/lib/mutation-errors";
-import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
+import { useIsMember } from "@/lib/membership";
 
 const MANUAL_MACHINE_PROVIDER_ID = "manual";
 
@@ -86,7 +88,18 @@ export function AddMachineContent({
 }) {
   const config = useSystemConfig();
   const hosts = useHosts();
+  const isMember = useIsMember();
   const accessReady = machineServerAccessReady(config.data?.serverAccess);
+  if (!accessReady && isMember && !config.isPending && !config.isError)
+    return (
+      <DialogHeader>
+        <DialogTitle>Add a machine</DialogTitle>
+        <DialogDescription>
+          Other machines can't reach this bb yet. Its owner sets that up in
+          Settings → Machines.
+        </DialogDescription>
+      </DialogHeader>
+    );
   if (!accessReady) {
     return (
       <MachineAccessGate
@@ -543,6 +556,7 @@ export function ManualMachineSetupView({
   onRegenerate: () => void;
   onOpenMachine: () => void;
 }) {
+  const isMember = useIsMember();
   return (
     <>
       <DialogHeader>
@@ -577,9 +591,11 @@ export function ManualMachineSetupView({
         <div className="flex items-center gap-2.5 rounded-md bg-muted/40 px-3 py-2.5">
           {connectedHost === null ? (
             <>
-              <Icon
-                name="Spinner"
-                className="size-4 shrink-0 animate-spin text-muted-foreground"
+              <ActivityMotion
+                motion="spin"
+                icon="Spinner"
+                className="shrink-0 text-muted-foreground"
+                iconClassName="size-4"
               />
               <span role="status" className="text-sm text-muted-foreground">
                 {command === null
@@ -616,7 +632,9 @@ export function ManualMachineSetupView({
       ) : null}
       {errorMessage === null ? (
         <p className="text-xs text-subtle-foreground">
-          {serverMachineNotice(serverMachineName)}
+          {isMember
+            ? "Only you can use it until you share it, and the owner and Admins of this bb, whose server gives it its work."
+            : serverMachineNotice(serverMachineName)}
         </p>
       ) : null}
     </>

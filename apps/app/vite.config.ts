@@ -71,6 +71,10 @@ export const sharedViteConfig = {
                 ],
               },
               {
+                name: "plugin-sdk-thread-members",
+                entries: ["src/components/plugin/plugin-sdk-thread-members.ts"],
+              },
+              {
                 name: "thread-detail",
                 entries: ["src/views/thread-detail/ThreadDetailView.tsx"],
               },
@@ -83,9 +87,6 @@ export const sharedViteConfig = {
         },
       },
     },
-  },
-  optimizeDeps: {
-    include: ["@xterm/addon-fit", "@xterm/addon-web-links", "@xterm/xterm"],
   },
   resolve: {
     conditions: ["source"],

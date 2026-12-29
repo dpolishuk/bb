@@ -33,6 +33,7 @@ const CODEX = "https://chatgpt.com/";
 const ANTHROPIC = "https://api.anthropic.com/";
 const OPENROUTER = "https://openrouter.ai/";
 const EXA = "https://mcp.exa.ai/";
+const POOL = "http://127.0.0.1:38886/api/v1/plugins/account-pool/http";
 
 function world(options: Partial<WebSearchArgs> = {}) {
   const sent: Sent[] = [];
@@ -208,6 +209,69 @@ describe("the web_search tool", () => {
     expect(found.isError).toBe(false);
     expect(found.text).toContain("No sources were returned.");
     expect(here.sent[0]?.headers.authorization).toBe("Bearer sk-or-from-oauth");
+  });
+
+  it("treats an answer that was cut off as a failed search, and asks the next route", async () => {
+    const here = world({ keyless: false });
+    here.signedIn.set("anthropic", oauth("claude-token"));
+    here.answers.set(ANTHROPIC, {
+      status: 200,
+      body: {
+        stop_reason: "max_tokens",
+        content: [{ type: "text", text: "The first three models are" }],
+      },
+    });
+    expect(await here.search("Which models came out?")).toMatchObject({
+      isError: true,
+      text: "The search failed. Claude: the answer was cut off before it was complete",
+    });
+
+    here.signedIn.set("openrouter", { type: "api_key", key: "sk-or-test" });
+    here.answers.set(OPENROUTER, {
+      status: 200,
+      body: { choices: [{ message: { content: "All five of them." } }] },
+    });
+    const found = await here.search("Which models came out?");
+    expect(found.isError).toBe(false);
+    expect(found.text).toContain("All five of them.");
+    expect(found.text).not.toContain("The first three");
+
+    here.answers.set(OPENROUTER, {
+      status: 200,
+      body: {
+        choices: [
+          { finish_reason: "length", message: { content: "All five" } },
+        ],
+      },
+    });
+    here.signedIn.set("openai-codex", oauth("codex-token"));
+    here.answers.set(CODEX, {
+      status: 200,
+      body: codexStream(
+        { type: "response.output_text.delta", delta: "All" },
+        { type: "response.incomplete" },
+      ),
+    });
+    const cutOff = await here.search("Which models came out?");
+    expect(cutOff.isError).toBe(true);
+    expect(cutOff.text.match(/cut off/gu)).toHaveLength(3);
+  });
+
+  it("tells every model that searches what day it is", async () => {
+    const here = world({
+      keyless: false,
+      now: () => new Date("2026-12-29T23:30:00Z"),
+    });
+    here.signedIn.set("openai-codex", oauth("codex-token"));
+    here.signedIn.set("anthropic", oauth("claude-token"));
+    here.signedIn.set("openrouter", { type: "api_key", key: "sk-or-test" });
+    await here.search("What is new?");
+    expect(here.sent).toHaveLength(3);
+    for (const sent of here.sent) {
+      expect(JSON.stringify(sent.body)).toContain(
+        "Today's date is 2026-12-29 (UTC).",
+      );
+    }
   });
 
   it("reports a refused or empty search as a failure the agent can read, and sends nothing for an empty or overlong question", async () => {
@@ -386,6 +450,66 @@ describe("the web_search tool", () => {
     expect(found.usage).toMatchObject({ input: 3000, output: 20 });
   });
 
+  it("searches through the Account Pooler with its token, and lets the pool pick the ChatGPT account", async () => {
+    const here = world();
+    here.signedIn.set(
+      "account-pool-codex",
+      oauth("pool-token", { baseUrl: `${POOL}/v1` }),
+    );
+    here.answers.set(POOL, {
+      status: 200,
+      body: codexStream(
+        { type: "response.output_text.delta", delta: "Pooled answer." },
+        {
+          type: "response.completed",
+          response: { usage: { input_tokens: 10, output_tokens: 2 } },
+        },
+      ),
+    });
+    const found = await here.search("anything");
+    expect(found.isError).toBe(false);
+    expect(found.details).toMatchObject({
+      via: "ChatGPT through Account Pooler",
+    });
+    const sent = here.sent[0]!;
+    expect(sent.url).toBe(`${POOL}/v1/responses`);
+    expect(sent.headers.authorization).toBe("Bearer pool-token");
+    expect(sent.headers["chatgpt-account-id"]).toBeUndefined();
+    expect(sent.body).toMatchObject({ model: "gpt-6-luna", stream: true });
+  });
+
+  it("searches through the Account Pooler's Claude accounts as Claude Code does", async () => {
+    const here = world();
+    here.signedIn.set(
+      "account-pool-claude",
+      oauth("pool-token", { baseUrl: POOL }),
+    );
+    here.answers.set(POOL, {
+      status: 200,
+      body: { content: [{ type: "text", text: "Pooled answer." }] },
+    });
+    const found = await here.search("anything");
+    expect(found.isError).toBe(false);
+    expect(found.details).toMatchObject({
+      via: "Claude through Account Pooler",
+    });
+    const sent = here.sent[0]!;
+    expect(sent.url).toBe(`${POOL}/v1/messages`);
+    expect(sent.headers.authorization).toBe("Bearer pool-token");
+    expect(sent.headers["anthropic-beta"]).toContain("oauth-2025-04-20");
+    expect(sent.body).toMatchObject({ model: "claude-haiku-5-5" });
+  });
+
+  it("skips an Account Pooler sign-in that holds no route", async () => {
+    const here = world();
+    here.signedIn.set("account-pool-codex", oauth("pool-token"));
+    here.answers.set(EXA, exaAnswer("Title: T\nURL: https://t.example\nText"));
+    expect((await here.search("anything")).isError).toBe(false);
+    expect(here.sent.map((sent) => new URL(sent.url).host)).toEqual([
+      "mcp.exa.ai",
+    ]);
+  });
+
   it("does not search with an API key sign-in to OpenAI or Anthropic, only a subscription", async () => {
     const here = world();
     here.signedIn.set("anthropic", { type: "api_key", key: "sk-ant" });
@@ -418,7 +542,13 @@ describe("the web_search tool", () => {
     const found = await here.search("anything");
     expect(found.isError).toBe(false);
     expect(found.details).toMatchObject({ via: "Exa" });
-    expect(here.asked).toEqual(["openai-codex", "anthropic", "openrouter"]);
+    expect(here.asked).toEqual([
+      "openai-codex",
+      "account-pool-codex",
+      "anthropic",
+      "account-pool-claude",
+      "openrouter",
+    ]);
     expect(here.sent.map((sent) => new URL(sent.url).host)).toEqual([
       "chatgpt.com",
       "api.anthropic.com",

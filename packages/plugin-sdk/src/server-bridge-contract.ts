@@ -1,10 +1,12 @@
 import type {
   ClientTurnRequestId,
   DynamicTool,
+  DynamicToolNamespace,
   InstructionMode,
   PendingInteractionPayload,
   PendingInteractionResolution,
   PromptInput,
+  ThreadSessionOption,
   ToolCallResponse,
 } from "@bb/domain";
 import type {
@@ -26,10 +28,18 @@ interface PluginServerBridgeSessionParams {
   threadId: string;
   options: BridgeExecutionOptions;
   dynamicTools: DynamicTool[];
+  /** Every namespace of the thread's tool sources, sorted by name, also those
+   * no tool in `dynamicTools` has right now. A bridge that groups its tools
+   * can keep a group's place while its tools change. */
+  dynamicToolNamespaces?: DynamicToolNamespace[];
   instructionMode: InstructionMode;
 }
 
-/** `thread/start` as a function call: the host bridge's params without `cwd`. */
+/**
+ * `thread/start` as a function call: the host bridge's params without `cwd`.
+ * bb also starts a thread again after its context was cleared; the provider
+ * thread it gets then must hold none of the old one's messages.
+ */
 export type PluginServerBridgeThreadStartParams =
   PluginServerBridgeSessionParams;
 
@@ -51,6 +61,8 @@ export interface PluginServerBridgeTurnStartParams {
    * outlives turns, so this is how a list that changed (a plugin loaded,
    * reloaded or disabled) reaches a thread that is already open. */
   dynamicTools: DynamicTool[];
+  /** As in `thread/start`, as they are at this turn. */
+  dynamicToolNamespaces?: DynamicToolNamespace[];
 }
 
 /**
@@ -67,6 +79,12 @@ export interface PluginServerBridgeThreadStopParams {
   providerThreadId: string;
   intent: "interrupt";
   activeTurnId: string | null;
+}
+
+export interface PluginServerBridgeBackgroundScriptStopParams {
+  threadId: string;
+  /** The `script.jobId` of the background task's item. */
+  jobId: string;
 }
 
 /** One thread core held as working when the bridge registered. */
@@ -135,6 +153,24 @@ export interface PluginServerBridgeAttachment {
   bytes: Uint8Array;
 }
 
+/** A file the agent read or made, to keep with a thread so that the person
+ * can see it: a picture a tool showed the model, say. */
+export interface PluginServerBridgeAttachmentWriteRequest {
+  threadId: string;
+  /** The name to keep it under; only its last part is used, made safe for
+   * any file system. */
+  name: string;
+  mimeType: string | null;
+  bytes: Uint8Array;
+}
+
+export interface PluginServerBridgeWrittenAttachment {
+  /** Where core keeps it, among the attachments of the thread's project: the
+   * `path` an `imageView` item names to show it. The same bytes under the
+   * same name give the same path, so writing again is safe. */
+  path: string;
+}
+
 /**
  * What core hands a server-placed bridge. The directions a host bridge writes
  * to stdout arrive here as function calls.
@@ -163,6 +199,13 @@ export interface PluginServerBridgeHost {
   readAttachment(
     request: PluginServerBridgeAttachmentRequest,
   ): Promise<PluginServerBridgeAttachment>;
+  /** Keep a file with the thread, where core keeps the files attached to its
+   * messages, for as long as the thread is kept. A server bridge has no
+   * machine to put a picture on, so this is how an `imageView` item of
+   * its can show one. Rejects for a file over the attachment size limit. */
+  writeAttachment(
+    request: PluginServerBridgeAttachmentWriteRequest,
+  ): Promise<PluginServerBridgeWrittenAttachment>;
 }
 
 /**
@@ -175,6 +218,10 @@ export interface PluginServerBridgeHost {
 export interface PluginServerBridgeModel {
   id: string;
   displayName: string;
+  /** Underlying provider for a bridge that offers models from multiple sources. */
+  routeProviderId?: string;
+  /** Human-readable name for the picker; defaults to the route provider ID. */
+  routeProviderLabel?: string;
   description: string;
   /** Lowest to highest. Non-empty. */
   supportedReasoningEfforts: readonly {
@@ -185,10 +232,19 @@ export interface PluginServerBridgeModel {
   defaultReasoningEffort: string;
   /** At most one entry is the default; with none, the first is. */
   isDefault: boolean;
+  /** The `bb/session-options` this model takes, with `value` as its default,
+   * as a host bridge's `model/list` entry carries them: the new-thread
+   * picker shows them and sends the choices as `options.sessionOptions` on
+   * the thread's first commands. A thread that is running shows the options
+   * its bridge last published as `bb/session-options` state. */
+  sessionOptions?: readonly ThreadSessionOption[];
 }
 
 export interface PluginServerBridgeModelList {
   models: readonly PluginServerBridgeModel[];
+  /** Models hidden from the primary dropdown unless already selected or matched
+   * by search (for example, dated snapshots shadowed by an alias). */
+  selectedOnlyModels?: readonly PluginServerBridgeModel[];
 }
 
 export interface PluginServerBridge {
@@ -217,6 +273,19 @@ export interface PluginServerBridge {
   threadStop(
     params: PluginServerBridgeThreadStopParams,
   ): Promise<{ providerCheckpointId?: string }>;
+  /**
+   * Stop one background script the bridge reported as a `stoppable`
+   * background task (`taskType: "local_script"`), and nothing else of the
+   * thread. It is asked for by the `script.jobId` the bridge gave the task,
+   * whether or not a turn is running, and also for a thread that has had no
+   * turn since the server started. Resolves with whether the script was
+   * running; the bridge then closes the task's item itself, as it does when
+   * the script ends. A bridge without this call has no background script
+   * that can be stopped by itself.
+   */
+  experimental_backgroundScriptStop?(
+    params: PluginServerBridgeBackgroundScriptStopParams,
+  ): Promise<{ stopped: boolean }>;
   /**
    * Called once when the bridge registers, with the threads core still holds
    * as working from before the server restarted; the list is empty when there

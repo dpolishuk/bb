@@ -41,7 +41,7 @@ import {
   parsePluginSource,
   runInstallCommand,
 } from "../../../src/services/plugins/install-sources.js";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import { createPluginService } from "../../../src/services/plugins/plugin-service.js";
 import { testLogger } from "../../helpers/test-app.js";
 import { expectCorePluginFoldersUnclaimable } from "../../helpers/core-plugin-folders.js";
@@ -233,6 +233,37 @@ function localGitCachePath(repoDir: string): string {
 }
 
 describe("plugin install sources", () => {
+  it.skipIf(process.platform === "win32")(
+    "keeps the content hash of a large nested plugin folder unchanged",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "bb-plugin-hash-"));
+      try {
+        for (let group = 0; group < 3; group += 1) {
+          for (let index = 0; index < 20; index += 1) {
+            const directory = join(root, `Group-${group}`, `dir-${index % 4}`);
+            await mkdir(directory, { recursive: true });
+            await writeFile(
+              join(directory, `file-${index}.txt`),
+              `group ${group} file ${index}\n`.repeat(index + 1),
+            );
+          }
+        }
+        await writeFile(join(root, "run.sh"), "#!/bin/sh\necho hi\n", {
+          mode: 0o755,
+        });
+        await writeFile(join(root, "README.md"), "readme\n", { mode: 0o644 });
+        await writeFile(join(root, "alpha.json"), "{}\n", { mode: 0o600 });
+        await symlink("Group-1/dir-2", join(root, "linked"));
+
+        expect(await hashInstallDir(root)).toBe(
+          "sha256:c1021e24f197db405caf7d56ac0d4c66cd509780361f00ef9c7cf272cbd7d4ee",
+        );
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("reads a Windows folder as a local git source", () => {
     expect(
       parsePluginSource("git:C:\\Users\\me\\plugins\\bb-plugin-foo@v1"),
@@ -460,7 +491,7 @@ async function createPluginInstallFixture() {
   const dataDir = join(workDir, "data");
   const counters = { materializationCount: 0 };
   const service = createPluginService({
-    aiServices: createAiServiceRegistry(),
+    aiServices: createAiServices({ changed: () => {} }),
     telemetry: createNoopTelemetryService(),
     db,
     hub: {
@@ -1160,7 +1191,7 @@ describe("plugin install flows", () => {
       const clonesBefore = fixture.counters.materializationCount;
 
       service = fixture.service = createPluginService({
-        aiServices: createAiServiceRegistry(),
+        aiServices: createAiServices({ changed: () => {} }),
         telemetry: createNoopTelemetryService(),
         db,
         hub: {
@@ -1264,7 +1295,7 @@ describe("plugin install flows", () => {
       await mkdir(`${entry.rootDir}.promoting`, { recursive: true });
       await writeFile(join(`${entry.rootDir}.promoting`, "partial"), "copy");
       service = fixture.service = createPluginService({
-        aiServices: createAiServiceRegistry(),
+        aiServices: createAiServices({ changed: () => {} }),
         telemetry: createNoopTelemetryService(),
         db,
         hub: {
@@ -2478,35 +2509,40 @@ describe("plugin install flows", () => {
     ).rejects.toThrowError(/reserves for its own folders under plugins\//);
   });
 
-  test("the bb plugin new scaffold installs and loads through the plugin service", async ({
-    fixture,
-  }) => {
-    const { workDir, service } = fixture;
+  test.for([
+    { api: "@get-bb/plugin-sdk", previewApi: false },
+    { api: "@get-bb/plugin", previewApi: true },
+  ])(
+    "the bb plugin new scaffold on $api installs and loads through the plugin service",
+    async ({ previewApi }, { fixture }) => {
+      const { workDir, service } = fixture;
 
-    const targetDir = join(workDir, "bb-plugin-scaffolded");
-    await scaffoldPlugin({
-      targetDir,
-      packageName: "bb-plugin-scaffolded",
-      bbVersion: "0.9.0",
-    });
-    await stat(join(targetDir, "skills", "example-todos", "SKILL.md"));
-    await stat(join(targetDir, ".gitignore"));
-    await stat(join(targetDir, "README.md"));
-    await linkScaffoldDependencies(targetDir);
-
-    const entry = await service.install(`path:${targetDir}`, {
-      kind: "root",
-    });
-    expect(entry.id).toBe("scaffolded");
-    expect(entry.status).toBe("running");
-    expect(entry.statusDetail).toBeNull();
-
-    await expect(
-      scaffoldPlugin({
+      const targetDir = join(workDir, "bb-plugin-scaffolded");
+      await scaffoldPlugin({
         targetDir,
         packageName: "bb-plugin-scaffolded",
         bbVersion: "0.9.0",
-      }),
-    ).rejects.toThrowError(/already exists/);
-  });
+        previewApi,
+      });
+      await stat(join(targetDir, "skills", "example-todos", "SKILL.md"));
+      await stat(join(targetDir, ".gitignore"));
+      await stat(join(targetDir, "README.md"));
+      await linkScaffoldDependencies(targetDir);
+
+      const entry = await service.install(`path:${targetDir}`, {
+        kind: "root",
+      });
+      expect(entry.id).toBe("scaffolded");
+      expect(entry.status).toBe("running");
+      expect(entry.statusDetail).toBeNull();
+
+      await expect(
+        scaffoldPlugin({
+          targetDir,
+          packageName: "bb-plugin-scaffolded",
+          bbVersion: "0.9.0",
+        }),
+      ).rejects.toThrowError(/already exists/);
+    },
+  );
 });

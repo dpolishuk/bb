@@ -8,10 +8,10 @@ import {
   getBuiltinProviders,
 } from "@earendil-works/pi-ai/providers/all";
 import {
-  experimental_createDeltaAssembler as createDeltaAssembler,
+  createDeltaAssembler,
   type DeltaAssembler,
   type ThreadEvent,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@get-bb/plugin/provider-bridge/testing";
 import {
   createPiDeltaTranslator,
   createPiModelContextWindowResolverFrom,
@@ -1832,6 +1832,69 @@ describe("pi delta translation equivalence", () => {
       }),
     ]);
     expect(harness.openTurnId()).toBe("");
+  });
+
+  it("omits noTurnFallback on tool_execution_update deltas while keeping it on tool_execution_start", () => {
+    const translator = createPiDeltaTranslator({
+      resolveModelContextWindow: builtinCatalogResolver,
+    });
+    const context = { threadId: THREAD_ID };
+
+    const startDeltas = translator.translate(
+      {
+        type: "tool_execution_start",
+        toolCallId: "tool-bash-1",
+        toolName: "bash",
+        args: { command: "echo hi" },
+      },
+      context,
+    );
+    expect(startDeltas).toEqual([
+      expect.objectContaining({
+        kind: "item.open",
+        noTurnFallback: expect.objectContaining({
+          rawType: "sdk/tool_execution_start",
+        }),
+      }),
+    ]);
+
+    const bashUpdateDeltas = translator.translate(
+      {
+        type: "tool_execution_update",
+        toolCallId: "tool-bash-1",
+        toolName: "bash",
+        partialResult: {
+          content: [{ type: "text", text: "hi\n" }],
+        },
+      },
+      context,
+    );
+    expect(bashUpdateDeltas).toEqual([
+      {
+        kind: "command.outputSnapshot",
+        key: { providerItemId: "tool-bash-1" },
+        text: "hi\n",
+      },
+    ]);
+
+    const readUpdateDeltas = translator.translate(
+      {
+        type: "tool_execution_update",
+        toolCallId: "tool-read-1",
+        toolName: "read",
+        partialResult: {
+          content: [{ type: "text", text: "partial output" }],
+        },
+      },
+      context,
+    );
+    expect(readUpdateDeltas).toEqual([
+      {
+        kind: "item.progress",
+        key: { providerItemId: "tool-read-1" },
+        message: "partial output",
+      },
+    ]);
   });
 
   it("ignores auto retry notifications for now", () => {

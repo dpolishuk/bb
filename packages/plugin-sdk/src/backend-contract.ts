@@ -559,10 +559,13 @@ export interface ServerAccessProviderDeclaration {
   availability():
     | (import("./machine-provider.js").PluginMachineProviderAvailability & {
         serverUrl?: string;
+        /** More addresses of the same route, for a computer on several networks. */
+        otherUrls?: string[];
       })
     | Promise<
         import("./machine-provider.js").PluginMachineProviderAvailability & {
           serverUrl?: string;
+          otherUrls?: string[];
         }
       >;
   acquire(context: {
@@ -578,6 +581,21 @@ export interface ServerAccessProviderDeclaration {
   }): Promise<void>;
 }
 
+/** What bb answers on this computer's own network. */
+export interface ServerAccessListening {
+  /**
+   * Whether bb may answer there. The user decides in Settings → Machines, and
+   * bb also needs Require sign-in to be on.
+   */
+  permission: "allowed" | "off" | "sign-in-required";
+  /** The port that bb answers on. */
+  port: number;
+  /** Where bb answers now, without the addresses it could not open. */
+  addresses: string[];
+  /** Why bb could not open some addresses. */
+  error: string | null;
+}
+
 export interface PluginServerAccess {
   register(declaration: ServerAccessProviderDeclaration): void;
   /**
@@ -586,6 +604,12 @@ export interface PluginServerAccess {
    * which re-checks availability for Machines settings and creation banners.
    */
   recheck(): void;
+  /**
+   * Open bb's port on private IPv4 addresses of this computer, in place of the
+   * ones this plugin asked for before. bb opens them only while the user
+   * allows it, and closes them when the plugin stops.
+   */
+  listenOn(addresses: readonly string[]): ServerAccessListening;
 }
 
 export interface PluginMachines extends MachineBootstrapApi {
@@ -979,9 +1003,22 @@ export interface PluginHttpRouteOptions {
    * handler runs.
    */
   experimental_oauthScope?: string;
+  /**
+   * `"everyone"` when others than the owner of this bb may use it. The calls it
+   * makes to bb have the rights of whoever uses it.
+   */
+  access?: "everyone";
 }
 
+export type ExperimentalPluginHttpCaller =
+  | { kind: "machine"; hostId: string | null }
+  | { kind: "owner"; serverHostId: string | null }
+  | { kind: "other" };
+
 export interface PluginHttp {
+  /** Identity resolved by core, not by the route or its token. An unmapped Connect machine has no hostId. */
+  experimental_caller(context: Context): ExperimentalPluginHttpCaller;
+
   /**
    * Register an HTTP route, mounted at
    * `/api/v1/plugins/<id>/http/<path>`. Auth modes (default "local"):
@@ -1008,7 +1045,7 @@ export interface PluginHttp {
   experimental_websocket(
     path: string,
     handler: ExperimentalPluginWebSocketHandler,
-    opts?: { auth?: PluginHttpAuthMode },
+    opts?: { auth?: PluginHttpAuthMode; access?: "everyone" },
   ): void;
 }
 
@@ -1034,6 +1071,7 @@ export interface PluginRpc {
    * `{ ok: false, error: { code, message, issues? } }`. Each handler gets
    * the call's context as its second argument; `experimental_caller` names
    * the plugin that called through `bb.sdk.plugins.callRpc`, or `client`,
+   * `experimental_user` is the bb user the call acts for,
    * and `experimental_signal` aborts when the caller stops waiting or this
    * plugin instance is reloaded, disabled or removed.
    */
@@ -1128,7 +1166,15 @@ export type PluginInteractionCancelReason =
   | "timeout";
 
 export type PluginInteractionResult =
-  | { outcome: "submitted"; value: JsonValue }
+  | {
+      outcome: "submitted";
+      value: JsonValue;
+      /**
+       * Who answered. When you send the answer on yourself, do it as them with
+       * `experimental_people.actAs`, or it counts as the owner's.
+       */
+      experimental_personId?: string;
+    }
   | { outcome: "cancelled"; reason: PluginInteractionCancelReason };
 
 /**
@@ -1220,6 +1266,11 @@ export interface PluginCliRegistration {
    * arguments.
    */
   rendersHelp?: boolean;
+  /**
+   * `"everyone"` when others than the owner of this bb may use it. The calls it
+   * makes to bb have the rights of whoever uses it.
+   */
+  access?: "everyone";
   run(
     argv: string[],
     ctx: PluginCliContext,
@@ -1253,6 +1304,12 @@ export type PluginAgentToolResult =
 export interface PluginAgentToolContext {
   threadId: string;
   projectId: string;
+  /**
+   * The id of this call's timeline row: the `callId` an
+   * `experimental_timelineRenderer` component receives for that row. Use it
+   * to tie what the plugin keeps about the call to the row that shows it.
+   */
+  callId: string;
   /**
    * Aborts when the tool-call request is cancelled, the thread is stopped or
    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
@@ -1324,6 +1381,21 @@ export interface PluginAgentToolRegistrationBase {
    * BB's standard rendering. See docs/api_to_audit.md.
    */
   presentation?: PluginRowPresentation;
+  /**
+   * Some agents keep only part of a long tool list (Antigravity caps the total
+   * size of its MCP tool definitions). For those, bb lists only a few tools
+   * directly and serves the rest through `bb_search_tools` and
+   * `bb_call_tool`. Set this for a tool the agent must see without searching,
+   * such as a question tool. Keep it small: bb lists marked tools only while
+   * they fit its direct-listing budget, and defers the rest. Other agents list
+   * every tool either way.
+   */
+  experimental_alwaysListed?: boolean;
+  /**
+   * `"everyone"` when others than the owner of this bb may use it. The calls it
+   * makes to bb have the rights of whoever uses it.
+   */
+  access?: "everyone";
 }
 
 /** Stable, plain-data context resolved by the server for one agent session. */
@@ -1420,6 +1492,112 @@ export interface PluginAgentConfiguration {
   /** Optional dynamic instructions. Output is truncated to 32768 characters. */
   instructions?: string;
 }
+
+/**
+ * A group of tools a plugin's tool source offers. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceToolNamespace {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result.
+   * `plugins` is bb's own and refused. */
+  name: string;
+  /** One line about the group, written by the plugin, not by a service it
+   * reaches. Whitespace is collapsed and text past 120 characters is cut. */
+  description: string;
+}
+
+/**
+ * One tool a plugin's tool source offers a thread's agent. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceTool {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result. */
+  name: string;
+  /** What the tool does, for the model. At most 4096 characters. */
+  description: string;
+  /** JSON-schema object (root `type: "object"`, at most 128 KiB serialized)
+   * for the arguments. Arguments reach {@link ExperimentalPluginToolSource.execute}
+   * unvalidated. */
+  inputSchema: Record<string, unknown>;
+  /** The `name` of one of the result's `namespaces`. A tool naming
+   * no listed namespace is left out. */
+  namespace?: string;
+}
+
+/** What a tool source's `list` returns. */
+export interface ExperimentalPluginToolSourceListing {
+  /** At most 128. */
+  tools: readonly ExperimentalPluginSourceTool[];
+  /**
+   * Groups for agents that group their tools: bb harness names each in its
+   * prompt and finds its tools on demand, so a namespace keeps its line while
+   * its tools change or while it has none. Agents that run on a machine get
+   * the tools without them. At most 128.
+   */
+  namespaces?: readonly ExperimentalPluginSourceToolNamespace[];
+}
+
+/** A plugin's per-thread tools. See
+ * {@link PluginAgents.experimental_registerToolSource}. */
+export interface ExperimentalPluginToolSource {
+  /** The tools for this thread's agent, or `null` for none. Synchronous; runs
+   * where `configure` runs, with the same context. */
+  list(
+    context: PluginAgentConfigurationContext,
+  ): ExperimentalPluginToolSourceListing | null;
+  /** Run one of the tools `list` offered this thread, by its name. */
+  execute(
+    name: string,
+    params: unknown,
+    ctx: PluginAgentToolContext,
+  ): PluginAgentToolResult | Promise<PluginAgentToolResult>;
+  /** How the transcript shows a call of any of these tools. */
+  presentation?: PluginRowPresentation;
+  /**
+   * `"everyone"` when others than the owner of this bb may use it. The calls it
+   * makes to bb have the rights of whoever uses it.
+   */
+  access?: "everyone";
+}
+
+/**
+ * One HTTP MCP server a plugin adds to an agent session. See
+ * {@link PluginAgents.experimental_contributeMcpServers}.
+ */
+export type ExperimentalPluginMcpServer = {
+  /**
+   * The server's name in the agent: 1 to 64 characters of `[a-zA-Z0-9_-]`.
+   * Agents build tool names from it (`mcp__<name>__<tool>` in Claude Code).
+   */
+  name: string;
+  /**
+   * Headers the agent sends with every request to the server. Values reach
+   * the agent's process and its MCP client, so send a credential that is
+   * scoped to the thread and expires, not a long-lived secret.
+   */
+  headers?: Readonly<Record<string, string>>;
+} & (
+  | {
+      /**
+       * Path of one of this plugin's `bb.http.route` routes, such as
+       * `"/mcp"`, optionally with a query string. bb turns it into an
+       * address the agent's machine can reach: on a machine that is not the
+       * server's, requests go through that machine's bb daemon, which signs
+       * them as the machine. The daemon sets `Authorization` itself, so that
+       * header is refused here; identify the thread with a header of your own.
+       */
+      route: string;
+      url?: never;
+    }
+  | {
+      /**
+       * An absolute `http:` or `https:` address, used as given. It must be
+       * reachable from the machine the agent runs on.
+       */
+      url: string;
+      route?: never;
+    }
+);
 
 // ---------------------------------------------------------------------------
 // Agent provider declarations.
@@ -1537,9 +1715,9 @@ export interface PluginProviderOptionDescriptor {
   description?: string;
   /** Host glyph name (`"Zap"`) or declared icon (`"<pluginId>/<name>"`, an
    * entry of this plugin's `bb.branding.experimental_icons`; any other plugin
-   * id or an undeclared name fails the load) shown beside a selected service
-   * tier. Host glyphs draw filled. Ignored for reasoning levels. Defaults to
-   * `"Zap"`. */
+   * id or an undeclared name fails the load). Service tiers default to
+   * `"Zap"`. On a reasoning level, an icon marks a separate mode button
+   * beside the effort slider. */
   experimental_icon?: string;
 }
 
@@ -1930,8 +2108,68 @@ export interface PluginAgents {
    * A repeated registration within one factory execution is rejected.
    */
   contributeInstructions(
-    provider: (ctx: { threadId: string; projectId: string }) => string | null,
+    provider: (ctx: {
+      threadId: string;
+      projectId: string;
+      /**
+       * Who else can read them. Left out when that is only the owner of the bb.
+       * Experimental: see docs/api_to_audit.md.
+       */
+      experimental_readers?: import("./people.js").InstructionReaders;
+    }) => string | null,
   ): void;
+  /**
+   * Add HTTP MCP servers to agent sessions. The callback gets the context
+   * `configure` gets and returns the servers for that thread, or `null` for
+   * none. It is synchronous and runs where `configure` runs (`thread.start`
+   * and `turn.submit`), and the result takes effect when the provider session
+   * is next constructed: a running session keeps the servers and headers it
+   * started with, so a credential in a header must outlive the session.
+   * Return the same value for the same thread while nothing changed: some
+   * providers rebuild a session whose servers differ on resume.
+   *
+   * The servers reach providers that run an agent on a machine and whose
+   * bridge accepts HTTP MCP servers: Claude Code, Codex, and ACP agents that
+   * declare HTTP MCP support. Other providers get nothing, and a provider
+   * whose agent runs in the bb server is never asked. Decide per
+   * `context.provider.id` which providers to serve.
+   *
+   * At most 16 servers, with names unique within the result. A name another
+   * plugin already contributed for the same session is dropped and logged. A
+   * throw or a malformed result contributes nothing for that resolution and
+   * is logged against the plugin. One callback per factory execution.
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_contributeMcpServers(
+    provider: (
+      context: PluginAgentConfigurationContext,
+    ) => readonly ExperimentalPluginMcpServer[] | null,
+  ): void;
+  /**
+   * Offer tools that differ per thread, such as the tools of the services a
+   * thread may use. `list` runs where `configure` runs (`thread.start` and
+   * `turn.submit`) with the same context, and its tools join the thread's
+   * dynamic tools as if registered with {@link registerTool}: a running
+   * session keeps the tools it started with, and bb harness takes a changed
+   * list at its next turn. A call of one of them goes to `execute` with the
+   * tool's name; bb routes it by the list it last got for that thread.
+   *
+   * Never both: a tool is not given to an agent session that also gets an MCP
+   * server from the same plugin through
+   * {@link experimental_contributeMcpServers} (the runtime drops it where the
+   * bridge takes HTTP MCP servers), so an agent with its own MCP client uses
+   * that and others use these tools.
+   *
+   * bb sorts the tools by namespace and name, and the namespaces by name, so
+   * the same listing gives the same tools in the same order every time.
+   *
+   * At most 128 tools and 128 namespaces. An entry that breaks a rule, or
+   * whose name another plugin's tool or source already uses, is dropped and
+   * logged, and so are a namespace another plugin's source already listed and
+   * the tools in it; a throw contributes nothing for that resolution. One
+   * source per factory execution. Experimental: see docs/api_to_audit.md.
+   */
+  experimental_registerToolSource(source: ExperimentalPluginToolSource): void;
 }
 
 /**
@@ -2062,6 +2300,11 @@ export interface PluginMentionProviderRegistration {
    */
   triggers?: readonly PluginMentionTrigger[];
   /**
+   * `"everyone"` when others than the owner of this bb may use it. The calls it
+   * makes to bb have the rights of whoever uses it.
+   */
+  access?: "everyone";
+  /**
    * Runs server-side as the user types after one of this provider's triggers
    * in the composer. Each call is time-boxed (2s) and failure-isolated: a slow
    * or throwing provider contributes an empty list — it can never break the
@@ -2160,13 +2403,27 @@ export interface PluginServerApi {
    * gate's `x-bb-gate-*` verdict on it (`x-bb-gate-auth: session` for the
    * owner's browser, `machine` with `x-bb-gate-machine-id`, or `oauth` with
    * `x-bb-gate-oauth-scope`), and treats a forwarded request without a
-   * verdict as signed out. On any request without the current value, the
+   * verdict as signed out. `account` with `x-bb-gate-account-id` is somebody
+   * else, and `experimental_tunnelAccounts` says whom the gate may let in that
+   * way. On any request without the current value, the
    * server deletes every `x-bb-gate-*` header before routes or plugins see
    * it. Never send the value anywhere but `loopbackBaseUrl`.
    */
   readonly experimental_tunnelMarker: {
     readonly header: string;
     readonly value: string;
+  };
+
+  /**
+   * For the same plugins: the accounts of the people here other than the
+   * owner, and whether an account that nobody here has may come to the join
+   * page. Send the list to the gate at every connect and every
+   * `people/changed`. The server checks each request itself, so a gate that is
+   * late only lets someone knock.
+   */
+  experimental_tunnelAccounts(): {
+    readonly accountIds: readonly string[];
+    readonly acceptsJoins: boolean;
   };
 
   /**
@@ -2377,6 +2634,17 @@ export type PluginBbSdk = Omit<BbSdk, "threads" | "environments"> & {
 export interface BbPluginApi {
   /** Internal: counts one meaningful use of a first-party plugin's UI. */
   internal_DO_NOT_USE_recordPluginUse(): void;
+  /** Internal: the shells behind bb's terminals, for the plugin that lists them. */
+  readonly internal_DO_NOT_USE_terminalShells: import("./terminals.js").TerminalShells;
+  /** Internal: who uses this bb. `People` from `@get-bb/plugin` is the way to it. */
+  readonly internal_DO_NOT_USE_people: import("./people.js").People;
+  /** Internal: opens this plugin's tables in bb's database. `@get-bb/plugin/bb-only/tables` has its type. */
+  readonly internal_DO_NOT_USE_database: object;
+  /** Internal: runs a listener inside the transaction that changes a thread. */
+  internal_DO_NOT_USE_onThreadWrite(
+    event: string,
+    listener: (payload: unknown) => unknown,
+  ): () => void;
   /** The plugin's own id (namespaces storage, routes, commands). */
   readonly pluginId: string;
   /** Leveled, plugin-scoped logger. */
@@ -2448,8 +2716,8 @@ export interface BbPluginApi {
    * server binds it before loading plugins, so it is available from the
    * moment factories run there — but isolated harnesses may not, so prefer
    * using it from handlers, services, and timers for portability.
-   * `threads.spawn` and `threads.fork` default `origin` to "plugin" and, for
-   * that origin, `originPluginId` to this plugin's id unless you set them.
+   * `threads.spawn` and `threads.fork` default `origin` to "plugin", and for
+   * that origin `originPluginId` is always this plugin's id.
    * Seeding `pluginMetadata` always attributes the new thread to this plugin,
    * overriding an explicit `origin` or `originPluginId`.
    */

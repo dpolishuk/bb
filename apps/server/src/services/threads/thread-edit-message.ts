@@ -1,3 +1,4 @@
+import { emitThreadWrite } from "../plugins/plugin-thread-writes.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   deleteThreadEventSuffixInTransaction,
@@ -421,6 +422,7 @@ export async function editThreadMessage(
   args: {
     environment: Parameters<typeof requireReadyThreadEnvironment>[0];
     payload: EditMessageRequest;
+    senderUserId: string | null;
     thread: Thread;
   },
 ): Promise<EditMessageResponse> {
@@ -642,6 +644,11 @@ export async function editThreadMessage(
             oldMaxSequence: target.oldMaxSequence,
             threadId: editableThread.id,
           });
+          emitThreadWrite(tx, "rewound", () => ({
+            threadId: editableThread.id,
+            from: target.requestSequence,
+            to: target.oldMaxSequence,
+          }));
           appendThreadEventsInTransaction(tx, carriedSettlements);
         },
         historyReplacement: {
@@ -656,6 +663,7 @@ export async function editThreadMessage(
       systemNotice: null,
       origin: null,
       originPluginId: null,
+      senderUserId: args.senderUserId,
       startedOnBehalfOf: null,
       trigger: "user",
     });

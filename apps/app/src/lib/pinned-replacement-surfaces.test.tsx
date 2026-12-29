@@ -22,6 +22,10 @@ import {
   usePluginThreadHeaderTitle,
 } from "@/components/plugin/PluginThreadHeaderTitle";
 import { usePluginThreadRailOutline } from "@/components/plugin/PluginThreadRail";
+import {
+  terminalRendererProviderAtom,
+  useTerminalRendererReplacement,
+} from "@/components/thread/terminal/terminal-renderer";
 import { threadRailOutlineProviderAtom } from "@/components/plugin/thread-rail-outline-pick";
 import {
   composerRendererProviderAtom,
@@ -148,6 +152,17 @@ const SURFACES: PinnedSurface[] = [
     useResolvedPluginId: () => resolvedPluginId(useDiffRendererReplacement()),
   },
   {
+    name: "terminal",
+    settingLabel: "Terminal",
+    setPick: (store, pick) => store.set(terminalRendererProviderAtom, pick),
+    registrations: ({ id, title }) => ({
+      terminalRenderers: [{ id, title, component }],
+    }),
+    optionTitle: (provider) => provider.title,
+    useResolvedPluginId: () =>
+      resolvedPluginId(useTerminalRendererReplacement()),
+  },
+  {
     name: "thread header title",
     settingLabel: "Thread header title",
     setPick: (store, pick) => store.set(threadHeaderTitleProviderAtom, pick),
@@ -168,13 +183,18 @@ const SURFACES: PinnedSurface[] = [
     settingLabel: "Plugin for .md files",
     setPick: (store, pick) => store.set(fileOpenerPreferenceAtom, { md: pick }),
     registrations: ({ id, title }) => ({
-      fileOpeners: [{ id, title, extensions: ["md"], component }],
+      fileOpeners: [
+        { id, title, extensions: ["md"], filenames: [], component },
+      ],
     }),
     optionTitle: (provider) => provider.title,
     useResolvedPluginId: () => {
       const resolved = resolveFileOpenerReplacement({
         registrations: usePluginSlotKind("fileOpeners"),
-        picks: useAtomValue(fileOpenerPreferenceAtom),
+        picks: {
+          byExtension: useAtomValue(fileOpenerPreferenceAtom),
+          byFilename: {},
+        },
         path: "README.md",
         boot: useExclusiveBootState(),
       });

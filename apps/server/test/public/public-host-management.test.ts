@@ -13,6 +13,8 @@ import {
   replaceStoredProviderModelCatalog,
   updateHost,
   upsertHostServerAccessGrant,
+  threads,
+  users,
 } from "@bb/db";
 import {
   createHostJoinCodeResponseSchema,
@@ -358,6 +360,7 @@ describe("public host management", () => {
             hostName: "Build Machine",
             instanceId: "instance-cloud-2",
             loadedEnvironments: [],
+            runningTerminalIds: [],
             localApiPort: 38_888,
             platform: "linux",
             protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
@@ -988,7 +991,7 @@ describe("public host management", () => {
     });
   });
 
-  it("asks the connect plugin to revoke the removed host's cloud machine", async () => {
+  it("asks the connect plugin to revoke the removed host's cloud machine for the person removing it", async () => {
     await withTestHarness(async (harness) => {
       const primary = seedHost(harness.deps, { id: "host_primary" });
       seedPrimaryHost(harness.deps, primary.id);
@@ -996,6 +999,7 @@ describe("public host management", () => {
         connectMachineId: "machine-cloud-remove",
         id: "host_cloud_remove",
       });
+      harness.pluginService.bindSdk({ baseUrl: "http://127.0.0.1:1" });
       const connectPlugin = await harness.pluginService.install(
         "builtin:connect",
         { kind: "root" },
@@ -1006,6 +1010,7 @@ describe("public host management", () => {
       });
       const revokeHandler = vi.fn(async () => ({ ok: true }));
       const revokeRecord = {
+        access: null,
         publication: null,
         declarations: {},
         inputSchema: z.object({ machineId: z.string() }),
@@ -1031,8 +1036,27 @@ describe("public host management", () => {
           result: { ok: true },
         });
 
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+      });
+      const agent = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .insert(users)
+        .values({ id: "usr_teammate", displayName: "Teammate" })
+        .run();
+      harness.db
+        .update(threads)
+        .set({ createdByUserId: "usr_teammate" })
+        .where(eq(threads.id, agent.id))
+        .run();
+
       const response = await harness.app.request(`${API}/hosts/${host.id}`, {
         method: "DELETE",
+        headers: {
+          "x-bb-cli": "1",
+          "x-bb-caller-thread": agent.id,
+          "x-bb-caller-thread-token": harness.deps.threadTokens.issue(agent.id),
+        },
       });
       expect(response.status).toBe(200);
       expect(invoke).toHaveBeenCalledWith(
@@ -1041,6 +1065,7 @@ describe("public host management", () => {
         revokeRecord,
         { machineId: "machine-cloud-remove" },
         { kind: "client" },
+        { id: "usr_teammate" },
         null,
       );
     });
@@ -1054,6 +1079,7 @@ describe("public host management", () => {
         connectMachineId: "machine-cloud-stuck",
         id: "host_cloud_stuck",
       });
+      harness.pluginService.bindSdk({ baseUrl: "http://127.0.0.1:1" });
       await harness.pluginService.install("builtin:connect", { kind: "root" });
       vi.spyOn(harness.pluginService, "invokeRpcHandler").mockResolvedValue({
         ok: false,

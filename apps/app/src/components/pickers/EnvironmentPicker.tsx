@@ -7,6 +7,7 @@ import {
   findLocalPathProjectSourceForHost,
 } from "@bb/domain";
 import type { SystemEnvironmentProvider } from "@bb/server-contract";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { pluginIconName } from "@/components/plugin/PluginIcon";
 import { Button } from "@bb/shared-ui/button";
@@ -417,12 +418,11 @@ export function EnvironmentPickerUI({
         >
           <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME}>
             {selectedProvider === undefined ? (
-              <Icon
-                name={isLoading ? "Spinner" : selected.icon}
-                className={cn(
-                  COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
-                  isLoading && "animate-spin",
-                )}
+              <ActivityMotion
+                motion="spin"
+                active={isLoading}
+                icon={isLoading ? "Spinner" : selected.icon}
+                iconClassName={COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS}
               />
             ) : (
               <EnvironmentProviderIcon
@@ -473,7 +473,7 @@ export function EnvironmentPickerUI({
         autoFocusRef={
           isLoading ? undefined : showSearch ? searchInputRef : commandRef
         }
-        className="flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] w-auto max-w-80 min-w-52 flex-col overflow-hidden p-0 max-md:min-h-0 max-md:w-full max-md:flex-1"
+        className="flex w-auto max-w-80 min-w-52 flex-col overflow-hidden p-0 max-md:min-h-0 max-md:w-full max-md:flex-1"
       >
         {isLoading ? (
           <ListLoadingPlaceholder label="Loading environments" />

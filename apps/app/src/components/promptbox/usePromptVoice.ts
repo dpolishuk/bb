@@ -59,6 +59,7 @@ export function usePromptVoice(
     onTranscript,
     onTranscribe: requestVoiceTranscription,
     getPromptContext,
+    getDraft: draft?.getCurrent,
     playCompletionTransition,
   });
 
@@ -73,6 +74,7 @@ export function usePromptVoice(
       microphoneWarning: voiceInput.microphoneWarning,
       isSupported: voiceInput.isSupported,
       stream: voiceInput.stream,
+      levels: voiceInput.levels,
       failedRecordings: voiceInput.failedRecordings,
       start: voiceInput.start,
       stop,
@@ -88,6 +90,7 @@ export function usePromptVoice(
       voiceInput.microphoneWarning,
       voiceInput.isSupported,
       voiceInput.stream,
+      voiceInput.levels,
       voiceInput.failedRecordings,
       voiceInput.start,
       stop,
