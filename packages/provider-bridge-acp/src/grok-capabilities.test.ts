@@ -22,6 +22,7 @@ function capabilities(args?: {
       systemPrompt: false,
     },
     logout: false,
+    steering: false,
     authMethods: [],
     initializeMeta: args?.initializeMeta ?? {},
     meta: args?.meta ?? {},
