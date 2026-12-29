@@ -491,6 +491,7 @@ describe("getProviderStates", () => {
               supportsThreadRename: false,
               supportsServiceTier: false,
               supportsNativeUserQuestion: false,
+              supportsSubagentMessaging: false,
               supportsFork: false,
               supportsSessionRewind: false,
               modelCatalogScope: "workspace",

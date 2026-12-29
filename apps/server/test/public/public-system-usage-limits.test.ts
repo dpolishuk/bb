@@ -167,6 +167,7 @@ describe("GET /api/v1/system/usage-limits", () => {
               supportsThreadRename: false,
               supportsServiceTier: false,
               supportsNativeUserQuestion: false,
+              supportsSubagentMessaging: false,
               supportsFork: false,
               supportsSessionRewind: false,
               modelCatalogScope: "workspace",

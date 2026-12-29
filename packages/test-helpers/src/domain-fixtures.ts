@@ -114,6 +114,7 @@ export function makeProviderInfo(
       supportsThreadRename: true,
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,
+      supportsSubagentMessaging: false,
       supportsFork: true,
       supportsSessionRewind: false,
       modelCatalogScope: "workspace",

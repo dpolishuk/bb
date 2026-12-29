@@ -192,6 +192,7 @@ it.each([{ machineIds: null }, { machineIds: ["primary-host"] }])(
         supportsThreadRename: false,
         supportsServiceTier: true,
         supportsNativeUserQuestion: false,
+        supportsSubagentMessaging: false,
         permissionModes: ["accept-edits" as const, "full" as const],
         supportsFork: true,
         supportsSessionRewind: false,

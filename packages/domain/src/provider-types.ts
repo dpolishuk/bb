@@ -51,7 +51,7 @@ const providerCapabilitiesSchema = z.object({
   supportsThreadRename: z.boolean(),
   supportsServiceTier: z.boolean(),
   supportsNativeUserQuestion: z.boolean(),
-  supportsSubagentMessaging: z.boolean().optional(),
+  supportsSubagentMessaging: z.boolean(),
   supportsFork: z.boolean(),
   supportsSessionRewind: z.boolean(),
   permissionModes: z.array(permissionModeSchema).min(1),

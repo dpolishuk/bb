@@ -14,7 +14,7 @@ export function SubagentActionControls({
   const [text, setText] = useState("");
   const [pending, setPending] = useState<"tell" | "cancel" | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  if (row.childRef === null || supportsSubagentMessaging !== true) return null;
+  if (row.childRef === null || !supportsSubagentMessaging) return null;
   const childRef = row.childRef;
 
   const run = async (kind: "tell" | "cancel") => {

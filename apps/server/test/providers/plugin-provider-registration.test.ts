@@ -57,6 +57,7 @@ describe("buildPluginProviderRegistration", () => {
         supportsThreadRename: true,
         supportsServiceTier: true,
         supportsNativeUserQuestion: true,
+        supportsSubagentMessaging: false,
         supportsFork: true,
         supportsSessionRewind: true,
         modelCatalogScope: "workspace",
@@ -107,6 +108,27 @@ describe("buildPluginProviderRegistration", () => {
       }),
     ).toStrictEqual({});
   });
+
+  it.each([false, true])(
+    "projects the subagent messaging flag as an explicit %s",
+    (enabled) => {
+      const registration = buildPluginProviderRegistration({
+        available: true,
+        pluginId: "acme-agent",
+        declaration: declaration({
+          capabilities: {
+            ...declaration().capabilities,
+            experimental_supportsSubagentMessaging: enabled,
+          },
+        }),
+        iconHash: null,
+        readSettings: NO_SETTINGS,
+      });
+      expect(registration.info.capabilities.supportsSubagentMessaging).toBe(
+        enabled,
+      );
+    },
+  );
 
   it("projects the target-state declaration fields onto ProviderInfo", () => {
     const registration = buildPluginProviderRegistration({

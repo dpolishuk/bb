@@ -58,6 +58,7 @@ function provider(id: string, displayName: string): ProviderInfo {
       supportsThreadRename: false,
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,
+      supportsSubagentMessaging: false,
       supportsFork: false,
       supportsSessionRewind: false,
       modelCatalogScope: "workspace",

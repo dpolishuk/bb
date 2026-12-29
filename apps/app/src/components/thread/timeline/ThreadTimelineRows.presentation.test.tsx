@@ -39,7 +39,9 @@ function renderRows(
   return render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter>
-        <ThreadProviderContext.Provider value={provider}>
+        <ThreadProviderContext.Provider
+          value={{ ...provider, supportsSubagentMessaging: false }}
+        >
           {ui}
         </ThreadProviderContext.Provider>
       </MemoryRouter>

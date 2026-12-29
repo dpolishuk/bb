@@ -199,9 +199,8 @@ export function buildPluginProviderRegistration(args: {
       supportsThreadRename,
       supportsServiceTier,
       supportsNativeUserQuestion,
-      ...(capabilities.experimental_supportsSubagentMessaging === true
-        ? { supportsSubagentMessaging: true }
-        : {}),
+      supportsSubagentMessaging:
+        capabilities.experimental_supportsSubagentMessaging === true,
       permissionModes: [...permissionModes],
       supportsFork: capabilities.fork !== "none",
       supportsSessionRewind: capabilities.fork === "checkpoint",

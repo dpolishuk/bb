@@ -65,6 +65,7 @@ function provider(
       supportsThreadRename: true,
       supportsServiceTier,
       supportsNativeUserQuestion: true,
+      supportsSubagentMessaging: false,
       supportsFork: true,
       supportsSessionRewind: true,
       permissionModes: ["auto"],
